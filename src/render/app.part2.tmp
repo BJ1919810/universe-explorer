@@ -1,0 +1,493 @@
+  }
+
+  get isReady(): boolean {
+    return this.ready;
+  }
+  get isManual(): boolean {
+    return this.options.manual;
+  }
+
+  start(): void {
+    if (this.running) return;
+    this.running = true;
+    if (this.options.manual) return;
+    this.lastFrameStamp = performance.now();
+    const loop = (now: number): void => {
+      if (!this.running || this.disposed) return;
+      const dtMs = now - this.lastFrameStamp;
+      this.lastFrameStamp = now;
+      this.recordFrameTime(dtMs);
+      this.tick(Math.min(dtMs / 1000, 0.1));
+      this.rafId = requestAnimationFrame(loop);
+    };
+    this.rafId = requestAnimationFrame(loop);
+  }
+
+  stop(): void {
+    this.running = false;
+    cancelAnimationFrame(this.rafId);
+  }
+
+  step(dt: number, steps = 1, render = true): void {
+    for (let i = 0; i < steps; i++) this.tick(dt, render && i === steps - 1);
+  }
+
+  setInput(partial: Partial<FlightIntent>): void {
+    this.inputOverride = { ...this.inputOverride, ...partial };
+  }
+
+  setSpeedScale(v: number): void {
+    this.flight.setSpeedScale(v);
+  }
+
+  getSpeedScale(): number {
+    return this.flight.speedScale;
+  }
+
+  setDebugMode(mode: DebugMode): void {
+    for (const rt of this.runtimes.values()) {
+      rt.materials.setMode(mode);
+      rt.materials.setAtmosphereEnabled(this.options.features.atmosphere);
+      for (const res of rt.gpuTiles.values()) {
+        res.setMaterial(rt.materials.forLevel(res.level));
+      }
+    }
+  }
+
+  /** 固定镜头（仅截图/对照使用，会瞬移）。 */
+  applyPreset(preset: CameraPreset): void {
+    const body = this.bodyForPreset(preset);
+    const target = this.runtimes.get(body.id);
+    const terrain = target?.terrain ?? this.activeRuntime.terrain;
+    const resolved = resolvePresetOnBody(preset, this.system, terrain, body);
+    // 切换活动天体到该镜头所属天体
+    if (this.runtimes.has(body.id)) {
+      this.activeBodyId = body.id;
+      this.streamingBodyId = body.id;
+      this.activeRuntime.setActive(true);
+      this.flight.setBodyConfig(this.flightConfigFor(body));
+      this.retargetBodyDependentObjects(body);
+    } else {
+      this.activeBodyId = body.id;
+    }
+    this.simTime = resolved.time;
+    this.flight.setPose(resolved.position, resolved.forward, resolved.up, 'fly');
+    this.camera.fov = resolved.fovYDeg;
+    this.camera.updateProjectionMatrix();
+    this.activePreset = preset.id;
+    this.landingRefusal = null;
+  }
+
+  applyPresetById(id: string): boolean {
+    const preset = presetById(id);
+    if (preset === undefined) return false;
+    this.applyPreset(preset);
+    return true;
+  }
+
+  private bodyForPreset(preset: CameraPreset): BodyDefinition {
+    const id = preset.bodyId;
+    return SYSTEM_BODIES.find((b) => b.id === id) ?? M1_PLANET;
+  }
+
+  setCameraPose(pos: Vec3, forward: Vec3, up: Vec3 = [0, 1, 0]): void {
+    this.flight.setPose(pos, forward, up, 'fly');
+    this.activePreset = null;
+  }
+
+  setTime(t: number): void {
+    this.simTime = t;
+  }
+
+  /** 手动切换活动天体（E2E 与调试用；等价于让它自然进入新天体的 SOI）。 */
+  setActiveBody(id: string): boolean {
+    const body = SYSTEM_BODIES.find((b) => b.id === id);
+    if (body === undefined) return false;
+    this.activeBodyId = id;
+    if (this.runtimes.has(id)) {
+      this.streamingBodyId = id;
+      this.activeRuntime.setActive(true);
+      this.flight.setBodyConfig(this.flightConfigFor(body));
+      this.retargetBodyDependentObjects(body);
+    }
+    return true;
+  }
+
+  cameraPosition(): Vec3 {
+    return this.flight.position;
+  }
+
+  flightSnapshot(): FlightSnapshot {
+    return this.flight.snapshot();
+  }
+
+  /** 活动天体固定系 → 系统惯性系。 */
+  systemPositionAt(time: number): Vec3 {
+    const body = this.activeBody;
+    const state = this.system.bodyStateAt(body.id, time);
+    const local = quatRotate(state.fixedRotation, this.flight.position);
+    return [
+      state.position[0] + local[0],
+      state.position[1] + local[1],
+      state.position[2] + local[2],
+    ];
+  }
+
+  debugTree(): unknown {
+    return this.tiles.debugTree();
+  }
+
+  debugRenderSet(): { key: string; level: number; distance: number; minH: number; maxH: number }[] {
+    const cam = this.flight.position;
+    const out: { key: string; level: number; distance: number; minH: number; maxH: number }[] = [];
+    for (const key of this.tiles.renderKeys()) {
+      const mesh = this.tiles.getMesh(key);
+      if (mesh === undefined) continue;
+      const d = length([
+        mesh.center[0] - cam[0],
+        mesh.center[1] - cam[1],
+        mesh.center[2] - cam[2],
+      ]);
+      out.push({
+        key,
+        level: Number(key.split('/')[1] ?? -1),
+        distance: Math.round(d),
+        minH: Math.round(mesh.minHeight),
+        maxH: Math.round(mesh.maxHeight),
+      });
+    }
+    out.sort((a, b) => a.distance - b.distance);
+    return out;
+  }
+
+  debugCoverage(cols = 48, rows = 27): {
+    total: number;
+    uncovered: number;
+    uncoveredFraction: number;
+    samples: { x: number; y: number; expected: string; rendered: string | null }[];
+  } {
+    const w = this.canvas.width;
+    const h = this.canvas.height;
+    const tanY = Math.tan((this.camera.fov * Math.PI) / 360);
+    const tanX = tanY * this.camera.aspect;
+    const fwd = quatRotate(this.flight.orientation, [0, 0, -1]);
+    const right = quatRotate(this.flight.orientation, [1, 0, 0]);
+    const up = quatRotate(this.flight.orientation, [0, 1, 0]);
+    const rendered = new Set(this.tiles.renderKeys());
+    let total = 0;
+    let uncovered = 0;
+    const samples: { x: number; y: number; expected: string; rendered: string | null }[] = [];
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const sx = ((c + 0.5) / cols) * w;
+        const sy = ((r + 0.5) / rows) * h;
+        const ndcX = (sx / w) * 2 - 1;
+        const ndcY = 1 - (sy / h) * 2;
+        const dir = normalize([
+          fwd[0] + right[0] * ndcX * tanX + up[0] * ndcY * tanY,
+          fwd[1] + right[1] * ndcX * tanX + up[1] * ndcY * tanY,
+          fwd[2] + right[2] * ndcX * tanX + up[2] * ndcY * tanY,
+        ]);
+        const expected = this.tiles.renderedTileAt(dir);
+        if (expected === null) continue;
+        total++;
+        if (!rendered.has(expected)) {
+          uncovered++;
+          if (samples.length < 12) {
+            samples.push({ x: Math.round(sx), y: Math.round(sy), expected, rendered: null });
+          }
+        }
+      }
+    }
+    return { total, uncovered, uncoveredFraction: total > 0 ? uncovered / total : 0, samples };
+  }
+
+  debugShadowState(): {
+    rendererEnabled: boolean;
+    lightCastShadow: boolean;
+    meshCastShadow: boolean;
+    meshReceiveShadow: boolean;
+    lightPosition: [number, number, number];
+    targetPosition: [number, number, number];
+    cameraNear: number;
+    cameraFar: number;
+    cameraSize: number;
+    renderTiles: number;
+  } {
+    const cam = this.sun.shadow.camera;
+    let meshCast = false;
+    let meshReceive = false;
+    for (const res of this.gpuTiles.values()) {
+      if (res.mesh.castShadow) meshCast = true;
+      if (res.mesh.receiveShadow) meshReceive = true;
+      if (meshCast && meshReceive) break;
+    }
+    return {
+      rendererEnabled: this.renderer.shadowMap.enabled,
+      lightCastShadow: this.sun.castShadow,
+      meshCastShadow: meshCast,
+      meshReceiveShadow: meshReceive,
+      lightPosition: [this.sun.position.x, this.sun.position.y, this.sun.position.z],
+      targetPosition: [
+        this.sun.target.position.x,
+        this.sun.target.position.y,
+        this.sun.target.position.z,
+      ],
+      cameraNear: cam.near,
+      cameraFar: cam.far,
+      cameraSize: cam.right - cam.left,
+      renderTiles: this.tiles.stats().renderTiles,
+    };
+  }
+
+  debugRay(screenX: number, screenY: number): {
+    key: string | null;
+    level: number;
+    visible: boolean;
+    distance: number;
+  } {
+    const w = this.canvas.width;
+    const h = this.canvas.height;
+    const ndcX = (screenX / w) * 2 - 1;
+    const ndcY = 1 - (screenY / h) * 2;
+    const tanY = Math.tan((this.camera.fov * Math.PI) / 360);
+    const tanX = tanY * this.camera.aspect;
+    const fwd = quatRotate(this.flight.orientation, [0, 0, -1]);
+    const right = quatRotate(this.flight.orientation, [1, 0, 0]);
+    const up = quatRotate(this.flight.orientation, [0, 1, 0]);
+    const dir = normalize([
+      fwd[0] + right[0] * ndcX * tanX + up[0] * ndcY * tanY,
+      fwd[1] + right[1] * ndcX * tanX + up[1] * ndcY * tanY,
+      fwd[2] + right[2] * ndcX * tanX + up[2] * ndcY * tanY,
+    ]);
+    const key = this.tiles.renderedTileAt(dir);
+    if (key === null) return { key: null, level: -1, visible: false, distance: -1 };
+    const level = Number(key.split('/')[1] ?? -1);
+    const dist = this.tiles.tileDistance(dir);
+    return { key, level, visible: true, distance: Math.round(dist) };
+  }
+
+  /** 每颗可登陆天体的 GPU 字节数之和（跨天体资源核算）。 */
+  totalGpuBytes(): number {
+    let sum = 0;
+    for (const rt of this.runtimes.values()) sum += rt.gpuBytes;
+    return sum;
+  }
+
+  state(): AppState {
+    const fwd = quatRotate(this.flight.orientation, [0, 0, -1]);
+    const body = this.activeBody;
+    const R = body.radius;
+    const dist = length(this.flight.position);
+    const f = this.flight.snapshot();
+    const sorted = Array.from(this.frameTimes.subarray(0, this.frameTimeCount)).sort(
+      (a, b) => a - b,
+    );
+    const pick = (q: number): number =>
+      sorted.length === 0 ? 0 : sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))]!;
+    const systemPos = this.systemPositionAt(this.simTime);
+    let nearestOther: { id: string; distance: number } | null = null;
+    for (const other of SYSTEM_BODIES) {
+      if (other.id === body.id) continue;
+      const p = this.system.bodyPositionAt(other.id, this.simTime);
+      const d = Math.hypot(
+        systemPos[0] - p[0],
+        systemPos[1] - p[1],
+        systemPos[2] - p[2],
+      );
+      if (nearestOther === null || d < nearestOther.distance) {
+        nearestOther = { id: other.id, distance: d };
+      }
+    }
+    return {
+      frame: this.frame,
+      simTime: this.simTime,
+      activeBodyId: body.id,
+      bodyName: body.name,
+      landable: body.landable,
+      landingRefusal: this.landingRefusal,
+      sunElevationDeg: this.sunElevationDeg,
+      backend: this.backend,
+      cameraPos: f.position,
+      forward: fwd,
+      altitude: dist - R,
+      speed: f.speed,
+      mode: f.mode,
+      grounded: f.grounded,
+      altitudeAboveGround: f.altitudeAboveGround,
+      groundHeight: f.groundHeight,
+      groundKey: f.groundKey,
+      groundLevel: f.groundLevel,
+      near: this.camera.near,
+      far: this.camera.far,
+      renderSize: [this.canvas.width, this.canvas.height],
+      pixelRatio: this.renderer.getPixelRatio(),
+      tiles: this.tiles.stats(),
+      gpuBytes: this.totalGpuBytes(),
+      drawCalls: this.lastDrawCalls,
+      triangles: this.lastTriangles,
+      gpuFrameMs: this.gpuFrameMs,
+      scatterMs: this.scatterMs,
+      frameTimeMs: {
+        p50: pick(0.5),
+        p95: pick(0.95),
+        p99: pick(0.99),
+        max: sorted.length === 0 ? 0 : sorted[sorted.length - 1]!,
+        samples: sorted.length,
+      },
+      debugMode: this.materials.getMode(),
+      errors: this.errors,
+      systemPosition: systemPos,
+      nearestOtherBody: nearestOther,
+    };
+  }
+
+  async waitForTiles(maxMs = 20_000, quietFrames = 20): Promise<boolean> {
+    if (!this.activeBody.landable) return false;
+    const start = performance.now();
+    let last = -1;
+    let stable = 0;
+    while (performance.now() - start < maxMs) {
+      this.tick(0, false);
+      const n = this.tiles.stats().renderTiles;
+      const pending = this.tiles.stats().pending + this.tiles.stats().queued;
+      if (n === last && n > 0 && pending === 0) {
+        stable++;
+        if (stable >= quietFrames) return true;
+      } else {
+        stable = 0;
+      }
+      last = n;
+      await new Promise<void>((r) => setTimeout(r, 50));
+    }
+    return false;
+  }
+
+  resetFrameTimes(): void {
+    this.frameTimeCount = 0;
+    this.frameTimeCursor = 0;
+  }
+
+  readback(): { mean: number; darkFraction: number; samples: number } {
+    this.renderer.render(this.scene, this.camera);
+    const c = document.createElement('canvas');
+    c.width = 96;
+    c.height = 54;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    if (ctx === null) return { mean: -1, darkFraction: 1, samples: 0 };
+    ctx.drawImage(this.canvas, 0, 0, c.width, c.height);
+    const data = ctx.getImageData(0, 0, c.width, c.height).data;
+    let sum = 0;
+    let dark = 0;
+    const n = c.width * c.height;
+    for (let i = 0; i < n; i++) {
+      const lum = (data[i * 4]! * 0.2126 + data[i * 4 + 1]! * 0.7152 + data[i * 4 + 2]! * 0.0722) / 255;
+      sum += lum;
+      if (lum < 0.01) dark++;
+    }
+    return { mean: sum / n, darkFraction: dark / n, samples: n };
+  }
+
+  analyzeFrame(sampleWidth = 160): FrameStats {
+    this.renderer.render(this.scene, this.camera);
+    const w = sampleWidth;
+    const h = Math.max(1, Math.round((sampleWidth * this.canvas.height) / Math.max(1, this.canvas.width)));
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    if (ctx === null) {
+      return {
+        width: 0, height: 0, meanRGB: [0, 0, 0],
+        lumP01: 0, lumP50: 0, lumP99: 0,
+        blownFraction: 1, crushedFraction: 1, saturatedFraction: 1, redDominantFraction: 1,
+        regions: [], grid: [],
+      };
+    }
+    ctx.drawImage(this.canvas, 0, 0, w, h);
+    const data = ctx.getImageData(0, 0, w, h).data;
+    const n = w * h;
+    const lums = new Float64Array(n);
+    const grid: number[] = [];
+    let sr = 0, sg = 0, sb = 0;
+    let blown = 0, crushed = 0, saturated = 0, redDom = 0;
+    for (let i = 0; i < n; i++) {
+      const r = data[i * 4]!;
+      const g = data[i * 4 + 1]!;
+      const b = data[i * 4 + 2]!;
+      sr += r; sg += g; sb += b;
+      const lum = (r * 0.2126 + g * 0.7152 + b * 0.0722) / 255;
+      lums[i] = lum;
+      if (lum > 0.97) blown++;
+      if (lum < 0.02) crushed++;
+      const mx = Math.max(r, g, b);
+      const mn = Math.min(r, g, b);
+      if (mx - mn > 60) saturated++;
+      if (r > 70 && r > g + 45 && r > b + 45) redDom++;
+      grid.push(r, g, b);
+    }
+    const sorted = Array.from(lums).sort((a, b) => a - b);
+    const q = (p: number): number => sorted[Math.min(sorted.length - 1, Math.floor(p * sorted.length))] ?? 0;
+    const regions: FrameRegion[] = [];
+    for (let band = 0; band < 3; band++) {
+      let count = 0, rr = 0, rg = 0, rb = 0, bl = 0, cr = 0;
+      for (let y = 0; y < h; y++) {
+        if (Math.min(2, Math.floor((y / h) * 3)) !== band) continue;
+        for (let x = 0; x < w; x++) {
+          const i = y * w + x;
+          const r = grid[i * 3]!, g = grid[i * 3 + 1]!, b = grid[i * 3 + 2]!;
+          rr += r; rg += g; rb += b; count++;
+          if (lums[i]! > 0.97) bl++;
+          if (lums[i]! < 0.02) cr++;
+        }
+      }
+      regions.push({
+        band,
+        meanRGB: count > 0 ? [rr / count, rg / count, rb / count] : [0, 0, 0],
+        blownFraction: count > 0 ? bl / count : 1,
+        crushedFraction: count > 0 ? cr / count : 1,
+      });
+    }
+    return {
+      width: w, height: h,
+      meanRGB: [sr / n, sg / n, sb / n],
+      lumP01: q(0.01), lumP50: q(0.5), lumP99: q(0.99),
+      blownFraction: blown / n,
+      crushedFraction: crushed / n,
+      saturatedFraction: saturated / n,
+      redDominantFraction: redDom / n,
+      regions, grid,
+    };
+  }
+
+  readPixels(points: readonly (readonly [number, number])[]): (readonly [number, number, number])[] {
+    this.renderer.render(this.scene, this.camera);
+    const c = document.createElement('canvas');
+    c.width = this.canvas.width;
+    c.height = this.canvas.height;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    if (ctx === null) return points.map(() => [0, 0, 0]);
+    ctx.drawImage(this.canvas, 0, 0);
+    return points.map(([x, y]) => {
+      const d = ctx.getImageData(Math.round(x), Math.round(y), 1, 1).data;
+      return [d[0]!, d[1]!, d[2]!] as const;
+    });
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    this.stop();
+    window.removeEventListener('resize', this.onResize);
+    window.removeEventListener('keydown', this.onDebugKey);
+    this.input.unbind(this.canvas);
+    for (const rt of this.runtimes.values()) rt.dispose();
+    this.runtimes.clear();
+    this.samplers.clear();
+    this.sunShadow.dispose();
+    this.clouds.dispose();
+    this.scatter.dispose();
+    this.stars.dispose();
+    this.renderer.dispose();
+  }
+}
+// __PART1_END__

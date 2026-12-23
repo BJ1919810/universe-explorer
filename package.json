@@ -1,0 +1,37 @@
+{
+  "name": "universe-explorer",
+  "private": true,
+  "version": "0.0.0",
+  "type": "module",
+  "description": "Browser-based open universe exploration game (Three.js + TypeScript, WebGPU-first)",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit -p tsconfig.json && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "playwright test",
+    "probe:env": "node scripts/env-probe.mjs",
+    "audit:eco01a": "node scripts/inspect-eco01a-glb.mjs",
+    "probe:eco01a": "node scripts/eco01a-probe.mjs",
+    "probe:eco01b": "node scripts/eco01b-evidence.mjs"
+  },
+  "dependencies": {
+    "astronomy-engine": "2.1.19",
+    "three": "0.187.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.0",
+    "@types/node": "22.20.8",
+    "@types/three": "0.187.0",
+    "@webgpu/types": "0.1.74",
+    "fflate": "0.8.4",
+    "typescript": "7.0.2",
+    "vite": "8.4.2",
+    "vitest": "5.1.2"
+  }
+}

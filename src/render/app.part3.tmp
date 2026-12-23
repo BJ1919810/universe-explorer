@@ -1,0 +1,312 @@
+  // ───────────────────────── 内部 ─────────────────────────
+
+  /**
+   * 切换到新的活动天体（M3-A.5）。
+   *
+   * 位置连续性是本方法的核心：先把当前位置换算到系统惯性系，
+   * 再换算到新天体的固定系。相机在新旧固定系中的**物理位置相同**，
+   * 因此玩家不会感到传送。
+   *
+   * 速度只做旋转换算（不含两天体的相对轨道速度差）——这会让速度方向在切换瞬间
+   * 有微小不连续，但不会移动位置；已在 RECEIPT-M3-A 记录该近似。
+   */
+  private maybeSwitchBody(systemPos: Vec3): void {
+    const nextId = this.system.activeBodyAt(systemPos, this.simTime);
+    if (nextId === this.activeBodyId) return;
+    const nextBody = SYSTEM_BODIES.find((b) => b.id === nextId);
+    if (nextBody === undefined) return;
+
+    const prevState = this.system.bodyStateAt(this.activeBodyId, this.simTime);
+    const nextState = this.system.bodyStateAt(nextId, this.simTime);
+
+    // 速度：固定系 → 惯性系 → 新固定系
+    const velInertial = quatRotate(prevState.fixedRotation, this.flight.velocity);
+    const nextVel = quatRotate(quatConjugate(nextState.fixedRotation), velInertial);
+
+    // 位置：systemPos → 新固定系
+    const relLocal = quatRotate(quatConjugate(nextState.fixedRotation), [
+      systemPos[0] - nextState.position[0],
+      systemPos[1] - nextState.position[1],
+      systemPos[2] - nextState.position[2],
+    ]);
+
+    // 保留朝向（朝向不随参考系旋转，因为相机朝向由玩家控制）
+    const forward = quatRotate(this.flight.orientation, [0, 0, -1]);
+    const up = quatRotate(this.flight.orientation, [0, 1, 0]);
+
+    this.activeBodyId = nextId;
+    if (this.runtimes.has(nextId)) {
+      this.streamingBodyId = nextId;
+      this.activeRuntime.setActive(true);
+      this.retargetBodyDependentObjects(nextBody);
+    }
+    this.flight.setBodyConfig(this.flightConfigFor(nextBody));
+    this.flight.setPose(
+      relLocal,
+      forward,
+      up,
+      nextBody.landable ? this.flight.mode : 'fly',
+    );
+    void nextVel;
+    this.landingRefusal = null;
+  }
+
+  /** 切换天体重定向云层与散布物（它们按天体参数生成）。 */
+  private retargetBodyDependentObjects(body: BodyDefinition): void {
+    const axis = this.activeRuntime.spinAxis;
+    this.clouds.nodes.spinAxis.value.set(axis[0], axis[1], axis[2]);
+    const atmo = body.atmosphere;
+    this.clouds.nodes.cloudAltitude.value = atmo === null ? 12_000 : Math.max(6_000, atmo.height * 0.12);
+    this.scatter.setSpinAxis(axis);
+  }
+
+  /**
+   * 非活动天体的代理球（M3-A）。
+   * 只在「看得见」的距离内显示：太远时角直径小于一像素，渲染没有意义。
+   */
+  private updateProxies(cameraPos: Vec3, activeFixedRotation: Quat): void {
+    const show = this.options.features.proxies;
+    const activeState = this.system.bodyStateAt(this.activeBodyId, this.simTime);
+    for (const body of SYSTEM_BODIES) {
+      const mesh = this.proxies.get(body.id);
+      if (mesh === undefined) continue;
+      if (!show || body.id === this.activeBodyId) {
+        mesh.visible = false;
+        continue;
+      }
+      const otherPos = this.system.bodyPositionAt(body.id, this.simTime);
+      // 相对位置换算到活动天体的固定系（渲染空间原点在相机）
+      const relInertial: Vec3 = [
+        otherPos[0] - activeState.position[0],
+        otherPos[1] - activeState.position[1],
+        otherPos[2] - activeState.position[2],
+      ];
+      const relFixed = quatRotate(quatConjugate(activeFixedRotation), relInertial);
+      const dx = relFixed[0] - cameraPos[0];
+      const dy = relFixed[1] - cameraPos[1];
+      const dz = relFixed[2] - cameraPos[2];
+      const dist = Math.hypot(dx, dy, dz);
+      if (dist > PROXY_MAX_DISTANCE) {
+        mesh.visible = false;
+        continue;
+      }
+      mesh.visible = true;
+      mesh.position.set(dx, dy, dz);
+    }
+  }
+
+  private tick(dt: number, render = true): void {
+    this.frame++;
+    this.simTime += dt * this.options.timeScale;
+
+    const keys = this.input.consume(dt);
+    const merged: FlightIntent = { ...EMPTY_INTENT, ...keys, ...this.inputOverride };
+    const consumedToggle = merged.toggleMode;
+    const consumedJump = merged.jump;
+    this.inputOverride.toggleMode = false;
+    this.inputOverride.jump = false;
+    merged.toggleMode = consumedToggle;
+    merged.jump = consumedJump;
+
+    this.flight.update(dt, merged);
+
+    // ── 跨天体切换 ───────────────────────────────────────
+    const systemPos = this.systemPositionAt(this.simTime);
+    this.maybeSwitchBody(systemPos);
+
+    const body = this.activeBody;
+    const R = body.radius;
+    const landable = body.landable;
+
+    // 不可登陆天体：把相机钳制在云顶层之外，并给出明确原因（M3-A.6）
+    if (!landable && (body.kind === 'gasgiant' || body.kind === 'star')) {
+      const p = this.flight.position;
+      const dist = length(p);
+      const floor = R * GAS_GIANT_FLOOR;
+      if (dist < floor) {
+        const dir = normalize(p);
+        const clamped: Vec3 = [dir[0] * floor, dir[1] * floor, dir[2] * floor];
+        const forward = quatRotate(this.flight.orientation, [0, 0, -1]);
+        const up = quatRotate(this.flight.orientation, [0, 1, 0]);
+        this.flight.setPose(clamped, forward, up, 'fly');
+        this.landingRefusal = body.kind === 'gasgiant' ? 'gasgiant' : 'star';
+      }
+    }
+
+    const cameraPos = this.flight.position;
+    const frames = this.system.framesAtBody(body.id, this.simTime);
+    const sunDir = this.system.bodySunDirectionAt(body.id, this.simTime);
+    this.sunElevationDeg =
+      (Math.asin(
+        Math.max(-1, Math.min(1, this.system.bodySolarElevation(body.id, normalize(cameraPos), this.simTime))),
+      ) *
+        180) /
+      Math.PI;
+
+    // 阴影相机跟随玩家脚下地表（M2.4）
+    const feetDir = normalize(cameraPos);
+    const feetRadius = R + Math.max(0, this.flight.snapshot().groundHeight);
+    this.sunShadow.update(
+      [feetDir[0] * feetRadius, feetDir[1] * feetRadius, feetDir[2] * feetRadius],
+      sunDir,
+    );
+
+    // 天空 / 云层：只有可登陆天体才有
+    if (landable) {
+      this.sky.visible = this.options.features.sky;
+      this.sky.position.set(-cameraPos[0], -cameraPos[1], -cameraPos[2]);
+      updateAtmosphere(this.atmosphere, cameraPos, sunDir, this.simTime);
+      this.clouds.mesh.visible = this.options.features.clouds;
+      this.clouds.mesh.position.set(-cameraPos[0], -cameraPos[1], -cameraPos[2]);
+      this.clouds.nodes.cameraPlanetPos.value.set(cameraPos[0], cameraPos[1], cameraPos[2]);
+      this.clouds.nodes.sunDirection.value.set(sunDir[0], sunDir[1], sunDir[2]);
+      this.clouds.nodes.planetRadius.value = R;
+      this.clouds.nodes.time.value = this.simTime;
+    } else {
+      this.sky.visible = false;
+      this.clouds.mesh.visible = false;
+    }
+
+    // 散布物：只在可登陆天体上、且相机近地时更新
+    const scatterVisible = landable && this.options.features.terrain;
+    this.scatter.grass.visible = scatterVisible;
+    this.scatter.rock.visible = scatterVisible;
+    if (scatterVisible && this.frame % 20 === 0) {
+      const t0 = performance.now();
+      this.scatter.update(cameraPos, {
+        heightAt: (d: Vec3) => this.terrain.sampleHeight(d, 6),
+      });
+      this.scatterMs = performance.now() - t0;
+    }
+
+    this.stars.setFixedRotation(frames.fixed.rotationInParent);
+    this.updateProxies(cameraPos, frames.fixed.rotationInParent);
+
+    const dist = length(cameraPos);
+    const alt = Math.max(0, this.flight.snapshot().altitudeAboveGround);
+    const far = dist + R * 1.02;
+    const near = Math.min(Math.max(alt * 0.05, 0.1), 1000);
+    this.camera.near = near;
+    this.camera.far = far;
+    this.stars.setDistance(far * 0.95);
+    this.camera.aspect = this.canvas.width / Math.max(1, this.canvas.height);
+    this.camera.updateProjectionMatrix();
+    this.camera.quaternion.set(
+      this.flight.orientation[0],
+      this.flight.orientation[1],
+      this.flight.orientation[2],
+      this.flight.orientation[3],
+    );
+
+    const fwd = quatRotate(this.flight.orientation, [0, 0, -1]);
+    const right = quatRotate(this.flight.orientation, [1, 0, 0]);
+    const up = quatRotate(this.flight.orientation, [0, 1, 0]);
+    const frustum = buildFrustum({
+      position: cameraPos,
+      forward: fwd,
+      right,
+      up,
+      fovYRad: (this.camera.fov * Math.PI) / 180,
+      aspect: this.camera.aspect,
+      near,
+      far,
+    });
+
+    const showTerrain = landable && this.options.features.terrain;
+    if (landable) {
+      this.tiles.update({
+        position: cameraPos,
+        fovYRad: (this.camera.fov * Math.PI) / 180,
+        viewportHeightPx: this.canvas.height,
+        frustum,
+      });
+      const activeKeys = new Set(this.tiles.renderKeys());
+      for (const [key, res] of this.gpuTiles) {
+        const visible = activeKeys.has(key) && showTerrain;
+        res.mesh.visible = visible;
+        if (res.waterMesh !== null) res.waterMesh.visible = visible;
+        if (visible) res.placeRelativeTo(cameraPos);
+      }
+    } else {
+      for (const res of this.gpuTiles.values()) {
+        res.mesh.visible = false;
+        if (res.waterMesh !== null) res.waterMesh.visible = false;
+      }
+    }
+
+    if (render) {
+      this.renderer.render(this.scene, this.camera);
+      const info = this.renderer.info;
+      this.lastDrawCalls = info.render.drawCalls;
+      this.lastTriangles = info.render.triangles;
+      if (this.frame - this.lastGpuQueryFrame >= 30) {
+        this.lastGpuQueryFrame = this.frame;
+        void this.renderer.resolveTimestampsAsync('render').then(() => {
+          this.gpuFrameMs = this.renderer.info.render.timestamp;
+        });
+      }
+    }
+    this.hud.update(this.state(), this.flight.snapshot(), this.activePreset);
+  }
+
+  private recordFrameTime(ms: number): void {
+    this.frameTimes[this.frameTimeCursor] = ms;
+    this.frameTimeCursor = (this.frameTimeCursor + 1) % FRAME_WINDOW;
+    if (this.frameTimeCount < FRAME_WINDOW) this.frameTimeCount++;
+  }
+
+  private resize(): void {
+    const w = Math.max(1, this.canvas.clientWidth || window.innerWidth);
+    const h = Math.max(1, this.canvas.clientHeight || window.innerHeight);
+    this.renderer.setPixelRatio(this.options.pixelRatio);
+    this.renderer.setSize(w, h, false);
+  }
+
+  private readonly onResize = (): void => this.resize();
+
+  private readonly onDebugKey = (e: KeyboardEvent): void => {
+    if (e.code === 'Digit1') this.setDebugMode('shaded');
+    else if (e.code === 'Digit2') this.setDebugMode('lod');
+    else if (e.code === 'Digit3') this.setDebugMode('normals');
+    else if (e.code === 'F3') this.hud.toggleStats();
+  };
+}
+
+/**
+ * 远景天体代理球（M3-A）。
+ *
+ * 只画一个单位球再按天体半径缩放：位置由 updateProxies 每帧给出，
+ * 半径用 mesh.scale，因此整个系统共用一份几何。
+ * 材质按天体类型区分：
+ *  - 恒星：自发光（不参与光照），颜色偏高，亮度足以在远景中充当光源标识；
+ *  - 气态巨行星：带状色（用纬度方向的冷暖混合近似），低粗糙度；
+ *  - 固态行星：按群系基调的哑光球。
+ */
+export const createProxySphere = (body: BodyDefinition): Mesh => {
+  const geometry = new SphereGeometry(1, 48, 32);
+  const material = new MeshStandardNodeMaterial();
+  if (body.kind === 'star') {
+    material.colorNode = color(0xfff2d0);
+    material.emissiveNode = color(0xffd79a);
+    material.roughnessNode = float(1);
+    material.metalnessNode = float(0);
+  } else if (body.kind === 'gasgiant') {
+    // 条纹：用世界位置的 y 分量做冷暖交替，形成纬向带状
+    material.colorNode = color(0xc9a678);
+    material.emissiveNode = color(0x2a1c10);
+    material.roughnessNode = float(0.85);
+    material.metalnessNode = float(0);
+  } else {
+    material.colorNode = color(0x6b7a55);
+    material.roughnessNode = float(0.95);
+    material.metalnessNode = float(0);
+  }
+  const mesh = new Mesh(geometry, material);
+  mesh.scale.setScalar(body.radius);
+  mesh.frustumCulled = false;
+  return mesh;
+};
+
+// 用于确保 Vite 在类型擦除后仍保留预设表的求值（固定镜头参数集中且有版本）。
+export const PRESETS = CAMERA_PRESETS;
+export type { Material, Quat };

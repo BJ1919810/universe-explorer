@@ -1,0 +1,1249 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <link rel="icon" href="data:," />
+    <title>Universe Explorer · 扎啤宇宙</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --font-sans: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif;
+        --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        --glass-bg: rgba(7, 13, 24, 0.62);
+        --glass-bg-strong: rgba(8, 15, 28, 0.84);
+        --glass-bg-hover: rgba(24, 46, 74, 0.78);
+        --glass-border: rgba(148, 206, 255, 0.19);
+        --glass-border-strong: rgba(148, 212, 255, 0.34);
+        --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+        --glass-shadow: 0 10px 30px rgba(2, 6, 16, 0.42);
+        --text-primary: #eef6ff;
+        --text-secondary: #b7cde4;
+        --text-muted: #a4bcd7;
+        --accent-cyan: #97e8ff;
+        --accent-sky: #8ecaff;
+        --accent-gold: #ffd485;
+        --accent-emerald: #7ee8b5;
+        --accent-warn: #ffb87a;
+      }
+
+      * { box-sizing: border-box; }
+
+      html, body {
+        margin: 0;
+        height: 100%;
+        background: #01030a;
+        overflow: hidden;
+        font-family: var(--font-sans);
+        color: var(--text-primary);
+        -webkit-font-smoothing: antialiased;
+      }
+
+      #view { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-user-drag: none; }
+      #view:focus { outline: none; }
+
+      /* Keep diagnostics, dialogs and camera controls available while flying. */
+      body[data-immersive] :is(#hud, #target, #help, #reticle, #star-focus, nav, #discovery-toast,
+        #ue-scanner-overlay, #ue-onboarding-bar, #scan-pulse) { display: none !important; }
+      body[data-immersive]:not([data-photo-mode="true"]) #immersive-hint {
+        display: block;
+        position: fixed;
+        bottom: 4.5vh;
+        left: 50%;
+        transform: translateX(-50%);
+        font: 13px/1.6 var(--font-sans);
+        color: #f2f7ff;
+        letter-spacing: .08em;
+        text-shadow: 0 1px 6px #081129, 0 2px 12px #031126;
+        pointer-events: none;
+        animation: hideHint 4s both;
+      }
+      #immersive-hint { display: none; }
+      @keyframes hideHint { 0%, 65% { opacity: 1; } 100% { opacity: 0; } }
+
+      /* Subtle cinematic reticle */
+      #reticle {
+        position: fixed;
+        left: 50%;
+        top: 50%;
+        transform: translate(-50%, -50%);
+        width: 4px;
+        height: 4px;
+        border-radius: 50%;
+        pointer-events: none;
+        background: rgba(255, 255, 255, 0.92);
+        box-shadow: 0 0 6px rgba(4, 16, 31, 0.9), 0 0 12px rgba(130, 224, 255, 0.45);
+      }
+      #reticle::after {
+        content: "";
+        position: absolute;
+        left: 50%;
+        top: 50%;
+        width: 20px;
+        height: 20px;
+        transform: translate(-50%, -50%);
+        border-radius: 50%;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        box-shadow: 0 0 4px rgba(0, 0, 0, 0.35);
+      }
+
+      /* Star / body inspection ring */
+      #star-focus {
+        position: fixed;
+        transform: translate(-50%, -50%);
+        width: 24px;
+        height: 24px;
+        pointer-events: none;
+        border: 1.5px solid rgba(154, 232, 255, 0.82);
+        border-radius: 50%;
+        box-shadow: 0 0 14px rgba(96, 214, 255, 0.42), inset 0 0 8px rgba(123, 232, 224, 0.18);
+        transition: border-color 140ms ease, box-shadow 140ms ease;
+      }
+      #star-focus::after {
+        content: attr(data-hint);
+        position: absolute;
+        top: 30px;
+        left: 50%;
+        transform: translateX(-50%);
+        white-space: pre;
+        font-family: var(--font-sans);
+        font-size: 12px;
+        line-height: 1.55;
+        letter-spacing: 0.02em;
+        color: #eaf9ff;
+        background: rgba(5, 11, 22, 0.78);
+        border: 1px solid rgba(140, 216, 255, 0.28);
+        backdrop-filter: blur(10px);
+        padding: 6px 12px;
+        text-align: center;
+        border-radius: 8px;
+        box-shadow: 0 8px 24px rgba(1, 5, 14, 0.55);
+      }
+      #star-focus.locked {
+        border-color: var(--accent-gold);
+        box-shadow: 0 0 16px rgba(255, 206, 118, 0.5), inset 0 0 8px rgba(255, 212, 133, 0.2);
+      }
+      body:has(dialog[open], #catalog:not([hidden])) :is(#star-focus, #reticle) { display: none; }
+
+      /* Top-left Exploration Instrument (#hud) */
+      #hud {
+        position: fixed;
+        top: 14px;
+        left: 14px;
+        margin: 0;
+        width: 284px;
+        padding: 11px 13px 10px;
+        color: var(--text-primary);
+        background: var(--glass-bg);
+        border: 1px solid var(--glass-border);
+        border-radius: 12px;
+        box-shadow: var(--glass-highlight), var(--glass-shadow);
+        backdrop-filter: blur(14px) saturate(145%);
+        pointer-events: none;
+        user-select: none;
+        transition: width 180ms ease, background 180ms ease, border-color 180ms ease;
+      }
+      #hud[data-expanded] {
+        width: 348px;
+        background: rgba(6, 12, 22, 0.78);
+        border-color: var(--glass-border-strong);
+      }
+      .hud-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .hud-title-wrap {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+      }
+      .hud-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        flex: none;
+        background: var(--accent-cyan);
+        box-shadow: 0 0 8px rgba(123, 232, 224, 0.75);
+      }
+      .hud-dot[data-mode="walk"] {
+        background: var(--accent-emerald);
+        box-shadow: 0 0 8px rgba(126, 232, 181, 0.75);
+      }
+      .hud-dot[data-mode="swim"] {
+        background: #5cc8ff;
+        box-shadow: 0 0 8px rgba(92, 200, 255, 0.8);
+      }
+      .hud-body {
+        font-size: 14px;
+        font-weight: 600;
+        letter-spacing: 0.03em;
+        color: var(--text-primary);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        text-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+      }
+      .hud-mode {
+        flex: none;
+        font-size: 11px;
+        font-weight: 500;
+        letter-spacing: 0.04em;
+        padding: 2px 8px;
+        border-radius: 999px;
+        color: #d8f8ff;
+        background: rgba(123, 232, 224, 0.14);
+        border: 1px solid rgba(123, 232, 224, 0.28);
+      }
+      .hud-mode[data-mode="walk"] {
+        color: #d8ffec;
+        background: rgba(126, 232, 181, 0.14);
+        border-color: rgba(126, 232, 181, 0.3);
+      }
+      .hud-mode[data-mode="swim"] {
+        color: #d6f0ff;
+        background: rgba(92, 200, 255, 0.16);
+        border-color: rgba(92, 200, 255, 0.34);
+      }
+      .hud-sub {
+        margin-top: 3px;
+        font-size: 11px;
+        color: var(--text-muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .hud-metrics {
+        margin-top: 9px;
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.62fr);
+        gap: 6px;
+        padding-top: 8px;
+        border-top: 1px solid rgba(160, 208, 255, 0.12);
+      }
+      .hud-metric {
+        min-width: 0;
+      }
+      .hud-metric-label {
+        display: block;
+        font-size: 10px;
+        letter-spacing: 0.08em;
+        color: var(--text-muted);
+        text-transform: uppercase;
+      }
+      .hud-metric-val {
+        display: block;
+        margin-top: 2px;
+        font-family: var(--font-mono);
+        font-size: 11.5px;
+        font-variant-numeric: tabular-nums;
+        color: var(--text-primary);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .hud-alert {
+        margin-top: 8px;
+        padding: 5px 8px;
+        border-radius: 7px;
+        font-size: 11px;
+        line-height: 1.45;
+        color: #ffe2bd;
+        background: rgba(255, 168, 76, 0.14);
+        border: 1px solid rgba(255, 184, 122, 0.32);
+      }
+      .hud-foot {
+        margin-top: 8px;
+        padding-top: 7px;
+        border-top: 1px solid rgba(160, 208, 255, 0.1);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 10.5px;
+        color: var(--text-muted);
+      }
+      .hud-perf {
+        font-family: var(--font-mono);
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .hud-toggle {
+        pointer-events: auto;
+        cursor: pointer;
+        flex: none;
+        border: 1px solid rgba(148, 206, 255, 0.22);
+        background: rgba(20, 38, 62, 0.55);
+        color: var(--text-secondary);
+        border-radius: 999px;
+        padding: 2px 8px;
+        font: 10.5px/1.4 var(--font-sans);
+        transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+      }
+      .hud-toggle:hover {
+        background: rgba(42, 76, 114, 0.78);
+        color: var(--text-primary);
+        border-color: rgba(148, 218, 255, 0.44);
+      }
+      .hud-telemetry {
+        margin: 9px 0 0;
+        padding-top: 9px;
+        border-top: 1px solid rgba(160, 208, 255, 0.14);
+        font-family: var(--font-mono);
+        font-size: 11px;
+        line-height: 1.55;
+        color: #bad3ee;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+      #hud:not([data-expanded]) .hud-telemetry {
+        display: none;
+      }
+
+      /* Top-center Navigation Pill (#target) */
+      #target {
+        position: fixed;
+        top: 14px;
+        left: 50%;
+        transform: translateX(-50%);
+        min-width: 240px;
+        max-width: min(560px, calc(100vw - 1480px));
+        padding: 8px 16px;
+        color: var(--text-primary);
+        background: var(--glass-bg);
+        border: 1px solid var(--glass-border);
+        border-radius: 12px;
+        box-shadow: var(--glass-highlight), var(--glass-shadow);
+        backdrop-filter: blur(14px) saturate(145%);
+        pointer-events: none;
+        text-align: center;
+        user-select: none;
+        text-shadow: 0 1px 3px rgba(0, 0, 0, 0.65);
+      }
+      #target[data-crossing] {
+        padding-bottom: 16px;
+      }
+      #target[data-crossing]::before {
+        content: "";
+        position: absolute;
+        left: 16px;
+        right: 16px;
+        bottom: 7px;
+        height: 3px;
+        border-radius: 999px;
+        background: rgba(110, 150, 190, 0.28);
+      }
+      #target[data-crossing]::after {
+        content: "";
+        position: absolute;
+        left: 16px;
+        bottom: 7px;
+        width: calc((100% - 32px) * var(--traveled-ratio, 0));
+        max-width: calc(100% - 32px);
+        height: 3px;
+        border-radius: 999px;
+        background: linear-gradient(90deg, #5cc8ff, #7be8e0 65%, #ffe29e);
+        box-shadow: 0 0 10px rgba(123, 232, 224, 0.65);
+      }
+      .target-warn {
+        margin-bottom: 4px;
+        padding: 3px 8px;
+        border-radius: 6px;
+        font-size: 11px;
+        font-weight: 500;
+        color: #ffe2bd;
+        background: rgba(255, 160, 74, 0.16);
+        border: 1px solid rgba(255, 184, 122, 0.34);
+      }
+      .target-sight {
+        font-size: 11.5px;
+        color: var(--accent-cyan);
+        letter-spacing: 0.04em;
+        margin-bottom: 2px;
+      }
+      .target-nav {
+        font-size: 13px;
+        font-weight: 550;
+        letter-spacing: 0.04em;
+        color: var(--text-primary);
+        font-variant-numeric: tabular-nums;
+      }
+      .target-meta {
+        margin-top: 3px;
+        font-size: 11px;
+        color: var(--text-muted);
+        letter-spacing: 0.03em;
+      }
+      /* Keep the target, warnings and arrivals below any wrapped toolbar. */
+      #flight-tools {
+        position: fixed;
+        inset: 14px 14px auto 312px;
+        display: flex;
+        flex-direction: column;
+        align-items: flex-end;
+        gap: 7px;
+        pointer-events: none;
+      }
+      #hud[data-expanded] ~ #flight-tools { left: 376px; }
+      @media (max-width: 1810px) {
+        #target {
+          position: relative;
+          inset: auto;
+          transform: none;
+          max-width: min(440px, 100%);
+          text-align: right;
+        }
+      }
+
+      /* Onboarding and contextual controls share a variable-height stack. */
+      #flight-footer {
+        position: fixed;
+        inset: auto 14px 14px;
+        display: flex;
+        flex-direction: column-reverse;
+        align-items: flex-start;
+        gap: 9px;
+        pointer-events: none;
+      }
+      #help {
+        margin: 0;
+        max-width: calc(100vw - 28px);
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px 12px;
+        padding: 7px 12px;
+        font-family: var(--font-sans);
+        font-size: 11.5px;
+        line-height: 1.4;
+        color: var(--text-secondary);
+        background: rgba(6, 12, 22, 0.52);
+        border: 1px solid rgba(148, 206, 255, 0.15);
+        border-radius: 10px;
+        box-shadow: var(--glass-highlight), 0 6px 20px rgba(2, 6, 16, 0.35);
+        backdrop-filter: blur(12px);
+        pointer-events: none;
+        user-select: none;
+        opacity: 0.86;
+      }
+      .help-item {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        white-space: nowrap;
+      }
+      .help-item kbd {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 18px;
+        padding: 1px 5px;
+        border-radius: 4px;
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        font-weight: 600;
+        color: #dff4ff;
+        background: rgba(148, 206, 255, 0.14);
+        border: 1px solid rgba(148, 206, 255, 0.26);
+        box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.35);
+      }
+      .help-sep {
+        width: 1px;
+        height: 12px;
+        background: rgba(148, 206, 255, 0.2);
+      }
+
+      /* Banner */
+      #discovery-toast {
+        max-width: 100%;
+        transform: translateY(-8px);
+        padding: 9px 18px;
+        border-radius: 999px;
+        border: 1px solid rgba(125, 240, 214, 0.34);
+        background: rgba(8, 16, 28, 0.72);
+        backdrop-filter: blur(14px);
+        -webkit-backdrop-filter: blur(14px);
+        color: #e8f7ff;
+        font-size: 13px;
+        letter-spacing: 0.06em;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.42);
+        pointer-events: none;
+        opacity: 0;
+        transition: opacity 0.45s ease, transform 0.45s ease;
+        z-index: 25;
+      }
+      #discovery-toast.show {
+        opacity: 1;
+        transform: translateY(0);
+      }
+      #banner {
+        max-width: min(420px, 100%);
+        overflow-wrap: anywhere;
+        font-size: 12px;
+        line-height: 1.5;
+        color: #ffe2bd;
+        background: rgba(42, 24, 9, 0.82);
+        border: 1px solid rgba(255, 180, 90, 0.38);
+        border-radius: 10px;
+        padding: 9px 12px;
+        white-space: pre-wrap;
+        display: none;
+        backdrop-filter: blur(12px);
+        box-shadow: var(--glass-shadow);
+      }
+
+      /* Top-right Navigation Toolbar */
+      nav {
+        max-width: 100%;
+        pointer-events: auto;
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+        align-items: center;
+        gap: 2px;
+        padding: 4px;
+        background: linear-gradient(125deg, rgba(9, 21, 49, 0.74), rgba(7, 14, 35, 0.52));
+        border: 1px solid rgba(183, 220, 255, .21);
+        border-radius: 10px;
+        box-shadow: 0 3px 18px rgba(2, 8, 27, .2);
+        backdrop-filter: blur(10px);
+      }
+      nav a, nav select, #catalog-toggle, #galaxy-toggle, #codex-toggle, #photo-toggle, #ue-bookmarks-toggle, #ue-settings-toggle {
+        font: 12.5px/20px var(--font-sans);
+        font-weight: 500;
+        letter-spacing: 0.02em;
+        color: #e4f2ff;
+        background: transparent;
+        border: 1px solid transparent;
+        border-radius: 6px;
+        padding: 5px 10px;
+        text-decoration: none;
+        transition: background 140ms ease, border-color 140ms ease, color 140ms ease, transform 120ms ease;
+      }
+      nav select option, nav select optgroup { background: #0c1b37; color: var(--text-primary); }
+      nav select {
+        max-width: 16em;
+        cursor: pointer;
+        color-scheme: dark;
+      }
+      nav a:hover,
+      nav select:hover,
+      #catalog-toggle:hover,
+      #galaxy-toggle:hover,
+      #codex-toggle:hover,
+      #photo-toggle:hover,
+      #ue-bookmarks-toggle:hover,
+      #ue-settings-toggle:hover,
+      #catalog-toggle[aria-expanded=true] {
+        background: var(--glass-bg-hover);
+        border-color: var(--glass-border-strong);
+        color: #ffffff;
+      }
+      #catalog-toggle[aria-expanded=true] {
+        border-color: rgba(123, 232, 224, 0.5);
+        box-shadow: 0 0 14px rgba(123, 232, 224, 0.18), var(--glass-highlight);
+      }
+      #catalog-toggle, #galaxy-toggle, #codex-toggle, #photo-toggle, #ue-bookmarks-toggle, #ue-settings-toggle, #catalog button { cursor: pointer; }
+      #codex-toggle.flash {
+        border-color: rgba(126, 232, 181, 0.78);
+        color: #d9fff0;
+        box-shadow: 0 0 18px rgba(126, 232, 181, 0.42), var(--glass-highlight);
+      }
+
+      /* Living Codex Modal & Scan Pulse */
+      #scan-pulse {
+        position: fixed;
+        left: 50%;
+        top: 50%;
+        width: 24px;
+        height: 24px;
+        margin-left: -12px;
+        margin-top: -12px;
+        border-radius: 50%;
+        border: 2px solid rgba(123, 232, 224, 0.85);
+        box-shadow: 0 0 24px rgba(123, 232, 224, 0.55), inset 0 0 14px rgba(123, 232, 224, 0.35);
+        pointer-events: none;
+        opacity: 0;
+        transform: scale(0.4);
+        z-index: 22;
+      }
+      #scan-pulse.active {
+        animation: codex-pulse 900ms cubic-bezier(0.18, 0.82, 0.28, 1) forwards;
+      }
+      @keyframes codex-pulse {
+        0% { opacity: 0.95; transform: scale(0.5); }
+        65% { opacity: 0.55; transform: scale(15); }
+        100% { opacity: 0; transform: scale(24); }
+      }
+
+      #codex-modal {
+        width: min(1160px, 92vw);
+        height: min(820px, 88vh);
+        padding: 0;
+        border: 1px solid var(--glass-border-strong);
+        border-radius: 16px;
+        background: linear-gradient(160deg, rgba(10, 19, 34, 0.95), rgba(5, 10, 20, 0.97));
+        color: var(--text-primary);
+        box-shadow: 0 28px 90px rgba(1, 4, 12, 0.86);
+        overflow: hidden;
+      }
+      #codex-modal[open] {
+        display: flex;
+        flex-direction: column;
+      }
+      #codex-modal::backdrop {
+        background: rgba(1, 5, 14, 0.78);
+        backdrop-filter: blur(8px);
+      }
+      .codex-header {
+        padding: 18px 22px 14px;
+        border-bottom: 1px solid rgba(148, 206, 255, 0.16);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 14px;
+      }
+      .codex-title-block h2 {
+        margin: 0;
+        font-size: 18px;
+        font-weight: 650;
+        letter-spacing: 0.04em;
+      }
+      .codex-title-block small {
+        display: block;
+        margin-top: 4px;
+        font-size: 12px;
+        color: var(--text-secondary);
+      }
+      .codex-progress-wrap {
+        flex: 1;
+        max-width: 340px;
+      }
+      #codex-progress-text {
+        font-size: 12px;
+        color: var(--accent-cyan);
+        font-family: var(--font-mono);
+        margin-bottom: 6px;
+      }
+      .codex-progress-bar {
+        height: 7px;
+        border-radius: 999px;
+        background: rgba(128, 178, 224, 0.18);
+        overflow: hidden;
+      }
+      #codex-progress-fill {
+        height: 100%;
+        width: 0%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, #5cc8ff, #7be8e0 60%, #7ee8b5);
+        box-shadow: 0 0 12px rgba(123, 232, 224, 0.55);
+        transition: width 260ms ease;
+      }
+      .codex-actions {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .codex-actions button {
+        cursor: pointer;
+        border: 1px solid rgba(148, 206, 255, 0.28);
+        background: rgba(24, 46, 74, 0.75);
+        color: var(--text-primary);
+        border-radius: 8px;
+        padding: 7px 12px;
+        font: 12.5px var(--font-sans);
+      }
+      .codex-actions button:hover {
+        background: rgba(38, 72, 112, 0.9);
+        border-color: rgba(148, 218, 255, 0.5);
+      }
+      #codex-scan-btn {
+        background: rgba(20, 74, 72, 0.78);
+        border-color: rgba(123, 232, 224, 0.45);
+        color: #d6fff9;
+      }
+      #codex-tabs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        padding: 12px 22px;
+        border-bottom: 1px solid rgba(148, 206, 255, 0.12);
+        background: rgba(6, 12, 22, 0.55);
+      }
+      .codex-tab {
+        cursor: pointer;
+        border: 1px solid rgba(148, 206, 255, 0.2);
+        background: rgba(16, 30, 50, 0.55);
+        color: var(--text-secondary);
+        border-radius: 999px;
+        padding: 5px 12px;
+        font: 12px var(--font-sans);
+        transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+      }
+      .codex-tab.active {
+        background: rgba(88, 198, 204, 0.24);
+        border-color: rgba(123, 232, 224, 0.65);
+        color: #ffffff;
+        font-weight: 600;
+      }
+      #codex-grid {
+        flex: 1;
+        min-height: 0;
+        overflow: auto;
+        padding: 18px 22px 24px;
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(236px, 1fr));
+        gap: 12px;
+        align-content: start;
+        scrollbar-width: thin;
+        scrollbar-color: rgba(148, 206, 255, 0.28) transparent;
+      }
+      .codex-card {
+        display: flex;
+        flex-direction: column;
+        padding: 13px 14px;
+        border-radius: 12px;
+        border: 1px solid rgba(148, 206, 255, 0.16);
+        background: rgba(12, 22, 38, 0.66);
+        transition: border-color 160ms ease, transform 160ms ease;
+      }
+      .codex-card.unlocked {
+        border-color: color-mix(in srgb, var(--codex-accent, #7be8e0) 48%, rgba(148, 206, 255, 0.2));
+        background: linear-gradient(150deg, color-mix(in srgb, var(--codex-accent, #7be8e0) 14%, rgba(12, 22, 38, 0.85)), rgba(8, 16, 28, 0.88));
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+      }
+      .codex-card.locked {
+        opacity: 0.72;
+        background: rgba(8, 14, 24, 0.56);
+      }
+      .codex-card-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 11px;
+      }
+      .codex-badge {
+        padding: 2px 7px;
+        border-radius: 999px;
+        background: color-mix(in srgb, var(--codex-accent, #7be8e0) 20%, rgba(16, 32, 54, 0.8));
+        border: 1px solid color-mix(in srgb, var(--codex-accent, #7be8e0) 45%, transparent);
+        color: #eaf7ff;
+      }
+      .codex-status {
+        color: var(--text-muted);
+        font-family: var(--font-mono);
+      }
+      .codex-card.unlocked .codex-status {
+        color: var(--accent-emerald);
+      }
+      .codex-card-title {
+        margin: 8px 0 3px;
+        font-size: 15px;
+        font-weight: 600;
+        color: var(--text-primary);
+      }
+      .codex-card.locked .codex-card-title {
+        color: var(--text-muted);
+      }
+      .codex-card-habitat {
+        font-size: 11.5px;
+        color: var(--accent-sky);
+        margin-bottom: 6px;
+      }
+      .codex-card-desc {
+        margin: 0;
+        font-size: 12px;
+        line-height: 1.55;
+        color: var(--text-secondary);
+        flex: 1;
+      }
+      .codex-card-foot {
+        margin-top: 9px;
+        padding-top: 7px;
+        border-top: 1px solid rgba(148, 206, 255, 0.12);
+        font-size: 11px;
+        color: var(--text-muted);
+      }
+      .codex-goto {
+        margin-top: 9px;
+        align-self: flex-start;
+        cursor: pointer;
+        border: 1px solid rgba(123, 232, 224, 0.35);
+        background: rgba(24, 58, 72, 0.55);
+        color: #c7f8f4;
+        border-radius: 7px;
+        padding: 4px 9px;
+        font: 11.5px var(--font-sans);
+      }
+      .codex-goto:hover {
+        background: rgba(38, 88, 108, 0.8);
+        color: #ffffff;
+      }
+
+      /* Photo Mode Overlay & Controls */
+      body[data-photo-mode="true"] :is(#hud, #target, #help, #reticle, #star-focus, nav, #catalog, #discovery-toast, #banner, #ue-scanner-overlay, #ue-onboarding-bar) {
+        display: none !important;
+      }
+      #photo-grid {
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        z-index: 20;
+        background-image:
+          linear-gradient(to right, transparent calc(33.333% - 0.5px), rgba(255, 255, 255, 0.22) 33.333%, transparent calc(33.333% + 0.5px), transparent calc(66.666% - 0.5px), rgba(255, 255, 255, 0.22) 66.666%, transparent calc(66.666% + 0.5px)),
+          linear-gradient(to bottom, transparent calc(33.333% - 0.5px), rgba(255, 255, 255, 0.22) 33.333%, transparent calc(33.333% + 0.5px), transparent calc(66.666% - 0.5px), rgba(255, 255, 255, 0.22) 66.666%, transparent calc(66.666% + 0.5px));
+      }
+      #photo-flash {
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        background: #ffffff;
+        opacity: 0;
+        z-index: 35;
+      }
+      #photo-flash.active {
+        animation: photo-shutter 300ms ease-out forwards;
+      }
+      @keyframes photo-shutter {
+        0% { opacity: 0.72; }
+        100% { opacity: 0; }
+      }
+      #photo-bar {
+        position: fixed;
+        left: 50%;
+        bottom: 18px;
+        transform: translateX(-50%);
+        width: min(860px, calc(100vw - 28px));
+        padding: 12px 16px;
+        border-radius: 14px;
+        background: rgba(6, 12, 24, 0.78);
+        border: 1px solid var(--glass-border-strong);
+        box-shadow: var(--glass-highlight), 0 16px 42px rgba(0, 4, 14, 0.58);
+        backdrop-filter: blur(16px) saturate(145%);
+        color: var(--text-primary);
+        z-index: 30;
+        user-select: none;
+      }
+      #photo-bar.collapsed {
+        opacity: 0;
+        pointer-events: none;
+      }
+      .photo-sliders {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 14px;
+      }
+      .photo-field label {
+        display: flex;
+        justify-content: space-between;
+        font-size: 11.5px;
+        color: var(--text-secondary);
+        margin-bottom: 5px;
+      }
+      .photo-field label span {
+        color: var(--accent-cyan);
+        font-family: var(--font-mono);
+      }
+      .photo-field input[type="range"] {
+        width: 100%;
+        accent-color: #7be8e0;
+        cursor: pointer;
+      }
+      .photo-toolbar {
+        margin-top: 10px;
+        padding-top: 9px;
+        border-top: 1px solid rgba(148, 206, 255, 0.14);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      #photo-status {
+        font-size: 11.5px;
+        color: var(--text-muted);
+      }
+      .photo-btns {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+      }
+      .photo-btns button {
+        cursor: pointer;
+        border: 1px solid rgba(148, 206, 255, 0.25);
+        background: rgba(20, 38, 62, 0.72);
+        color: var(--text-primary);
+        border-radius: 8px;
+        padding: 6px 11px;
+        font: 12px var(--font-sans);
+      }
+      .photo-btns button:hover {
+        background: rgba(36, 68, 106, 0.9);
+        border-color: rgba(148, 218, 255, 0.48);
+      }
+      .photo-btns button[aria-pressed="true"] {
+        border-color: rgba(123, 232, 224, 0.6);
+        background: rgba(54, 140, 160, 0.35);
+      }
+      #photo-capture-btn {
+        background: linear-gradient(135deg, #7be8e0, #8cf2c9);
+        color: #042024;
+        border: none;
+        font-weight: 650;
+      }
+      #photo-capture-btn:hover {
+        background: linear-gradient(135deg, #9af6ef, #b2fce0);
+      }
+
+      /* Body Catalog Panel */
+      #catalog {
+        position: fixed;
+        right: 14px;
+        top: 64px;
+        width: min(376px, calc(100vw - 28px));
+        padding: 16px;
+        background: linear-gradient(155deg, rgba(14, 26, 44, 0.92), rgba(5, 11, 22, 0.94));
+        border: 1px solid var(--glass-border-strong);
+        box-shadow: var(--glass-highlight), 0 20px 60px rgba(1, 5, 14, 0.65);
+        backdrop-filter: blur(18px) saturate(150%);
+        border-radius: 14px;
+        color: var(--text-primary);
+        font: 14px/1.4 var(--font-sans);
+        max-height: calc(100vh - 136px);
+        overflow: auto;
+        scrollbar-width: thin;
+        scrollbar-color: rgba(148, 206, 255, 0.28) transparent;
+      }
+      #catalog header { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+      #catalog-title { font-size: 16px; letter-spacing: 0.04em; font-weight: 600; }
+      #catalog-switch {
+        border: 1px solid rgba(146, 215, 255, 0.34);
+        border-radius: 7px;
+        padding: 5px 10px;
+        color: #caeaff;
+        background: rgba(34, 72, 114, 0.42);
+        font-size: 12px;
+        transition: background 140ms ease, border-color 140ms ease;
+      }
+      #catalog-switch:hover { background: rgba(52, 102, 152, 0.58); border-color: rgba(146, 215, 255, 0.56); }
+      #orbit-panel {
+        margin-top: 12px;
+        position: relative;
+        background: radial-gradient(ellipse at 50% 45%, #122640, #060d1a 82%);
+        border: 1px solid rgba(148, 206, 255, 0.14);
+        border-radius: 10px;
+        overflow: hidden;
+      }
+      #orbit-panel canvas { display: block; width: 100%; height: auto; cursor: crosshair; }
+      #orbit-panel > small { position: absolute; right: 9px; bottom: 5px; font-size: 10px; pointer-events: none; color: #89a6c4; }
+      #orbit-switch {
+        position: absolute;
+        left: 7px;
+        top: 7px;
+        border: 1px solid rgba(148, 206, 255, 0.22);
+        background: rgba(16, 32, 54, 0.72);
+        color: #d0ebff;
+        padding: 4px 9px;
+        border-radius: 6px;
+        font-size: 11px;
+        backdrop-filter: blur(8px);
+      }
+      @media (max-height: 700px) { #orbit-panel canvas { width: min(100%, 252px); margin: auto; } }
+      #catalog-list { margin: 12px 0; }
+      #catalog-list button {
+        display: grid;
+        width: 100%;
+        align-items: center;
+        text-align: left;
+        grid-template-columns: 18px 34px 1fr auto;
+        gap: 6px;
+        border: 1px solid transparent;
+        border-radius: 9px;
+        padding: 9px 7px;
+        color: inherit;
+        background: transparent;
+        font: inherit;
+        font-size: 13px;
+        transition: background 120ms ease, border-color 120ms ease;
+      }
+      #catalog-list button:hover { background: rgba(154, 204, 255, 0.1); }
+      #catalog-list button[aria-pressed=true] {
+        border-color: rgba(123, 232, 224, 0.45);
+        background: rgba(72, 162, 218, 0.2);
+      }
+      #catalog-list button.moon { padding-left: 20px; grid-template-columns: 18px 20px 1fr auto; }
+      #catalog-list kbd { color: #88accf; font: 11.5px var(--font-mono); }
+      #catalog-list span:last-child { text-align: right; color: var(--accent-cyan); font-size: 11.5px; font-variant-numeric: tabular-nums; }
+      #catalog small { display: block; font-size: 11px; color: var(--text-muted); line-height: 1.6; }
+      #catalog-list i { justify-self: center; width: 22px; height: 22px; border-radius: 50%; box-shadow: inset -5px -3px 6px rgba(2, 11, 27, 0.8); }
+      #catalog-list .moon i { width: 13px; height: 13px; }
+      #catalog-list .star {
+        width: 26px;
+        height: 26px;
+        background: radial-gradient(at 40% 35%, #fffcef, #ffe090 55%, #f0813e);
+        box-shadow: 0 0 14px rgba(255, 182, 100, 0.45);
+      }
+      .temperate { background: radial-gradient(ellipse at 33% 27%, #98b796 10%, transparent 38%), #217fb8; }
+      .gasgiant { background: repeating-linear-gradient(18deg, #a85832, #ffc780 4px, #ffe9bd 6px); }
+      .lunar { background: #bdb6b0; }
+      .ice { background: linear-gradient(30deg, #4879b8, #c7f5ff); }
+      .basalt { background: #917580; }
+      .martian { background: #e68b51; }
+      @media (max-width: 1160px) { #catalog { top: 140px; max-height: calc(100vh - 215px); } }
+
+      /* Fatal screen */
+      #fatal {
+        position: fixed;
+        inset: 0;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        padding: 32px;
+        color: #ffb4a8;
+        background: #01030a;
+        font-family: var(--font-mono);
+        font-size: 14px;
+        white-space: pre-wrap;
+      }
+
+      /* Galaxy & Cluster Atlas Dialogs */
+      #galaxy, #cluster-atlas {
+        background: #050a14;
+        color: var(--text-primary);
+        border: 1px solid var(--glass-border-strong);
+        padding: 0;
+        border-radius: 16px;
+        width: min(1500px, 95vw);
+        height: min(940px, 92vh);
+        font: 14px/1.5 var(--font-sans);
+        overflow: hidden;
+        box-shadow: 0 28px 90px rgba(0, 4, 12, 0.85);
+      }
+      #galaxy[open] { display: grid; grid-template-columns: minmax(0, 1fr) min(310px, 36vw); }
+      #cluster-atlas[open] { display: grid; grid-template-columns: minmax(0, 1fr) min(326px, 36vw); }
+      #galaxy::backdrop, #cluster-atlas::backdrop { background: rgba(1, 5, 12, 0.84); backdrop-filter: blur(6px); }
+      .galaxy-view { position: relative; min-height: 0; overflow: hidden; }
+      #atlas, #cluster-map-view { width: 100%; height: 100%; position: absolute; inset: 0; cursor: crosshair; touch-action: none; }
+      #galaxy header, #galaxy footer, #cluster-atlas header, #cluster-atlas footer {
+        pointer-events: none;
+        position: absolute;
+        left: 22px;
+        color: #b4cde2;
+        letter-spacing: 0.04em;
+        text-shadow: 0 2px 10px rgba(0, 0, 0, 0.8);
+      }
+      #galaxy header, #cluster-atlas header { top: 18px; }
+      #galaxy header b, #cluster-atlas header b { color: #f4fbff; font-size: 18px; margin-right: 11px; }
+      #galaxy footer, #cluster-atlas footer { bottom: 16px; font-size: 12px; }
+      #galaxy aside, #cluster-atlas aside {
+        overflow: auto;
+        min-height: 0;
+        padding: 24px 20px;
+        background: linear-gradient(180deg, #0d1829, #08101c);
+        border-left: 1px solid rgba(148, 206, 255, 0.16);
+        scrollbar-width: thin;
+        scrollbar-color: rgba(148, 206, 255, 0.25) transparent;
+      }
+      #galaxy h3, #cluster-atlas h3 { font-size: 17px; margin: 18px 0 12px; font-weight: 550; overflow-wrap: anywhere; }
+      #galaxy small, #cluster-atlas small { letter-spacing: 0.14em; color: #7ec2e6; font-size: 11px; }
+      #galaxy p, #cluster-atlas p, #cluster-status { color: #95adc6; font-size: 13px; line-height: 1.7; }
+      #galaxy hr { border: none; border-bottom: 1px solid rgba(148, 206, 255, 0.14); margin: 22px 0; }
+      #galaxy button, #cluster-atlas button {
+        color: #dff0ff;
+        cursor: pointer;
+        background: rgba(24, 42, 66, 0.88);
+        border: 1px solid rgba(128, 178, 224, 0.28);
+        padding: 8px 12px;
+        border-radius: 8px;
+        font: 13px var(--font-sans);
+        transition: background 140ms ease, border-color 140ms ease;
+      }
+      #galaxy button:hover, #cluster-atlas button:hover:not(:disabled) {
+        background: rgba(38, 68, 102, 0.95);
+        border-color: rgba(148, 212, 255, 0.48);
+      }
+      #cluster-atlas button:disabled { opacity: 0.38; cursor: default; }
+      .atlas-row, .atlas-picks { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+      .atlas-picks { display: grid; grid-template-columns: 1fr 1fr; margin-bottom: 10px; }
+      #atlas-address, #cluster-address {
+        min-width: 0;
+        flex: 1;
+        background: #050c16;
+        border: 1px solid rgba(128, 178, 224, 0.26);
+        color: #effaff;
+        padding: 8px 10px;
+        border-radius: 8px;
+        font: 13px var(--font-mono);
+      }
+      #atlas-detail, #cluster-detail {
+        color: #c4daec;
+        line-height: 1.9;
+        white-space: pre-line;
+        font-size: 13.5px;
+        font-variant-numeric: tabular-nums;
+        overflow-wrap: anywhere;
+      }
+      #galaxy #atlas-select, #cluster-atlas #cluster-select {
+        margin-top: 22px;
+        width: 100%;
+        background: linear-gradient(135deg, #7be8e0, #9bf3da);
+        color: #062126;
+        border: none;
+        font-weight: 650;
+        padding: 12px;
+        box-shadow: 0 8px 22px rgba(123, 232, 224, 0.25);
+      }
+      #galaxy #atlas-select:hover, #cluster-atlas #cluster-select:hover:not(:disabled) {
+        background: linear-gradient(135deg, #9cf5ee, #b8fceb);
+      }
+      #atlas-disk {
+        min-width: 0;
+        flex: 1;
+        padding: 8px 10px;
+        background: #0b1a2a;
+        color: #c8f3f1;
+        border: 1px solid rgba(108, 198, 206, 0.34);
+        border-radius: 8px;
+      }
+      #galaxy #atlas-group { color: #9feee5; border-color: rgba(108, 198, 206, 0.36); }
+    </style>
+  </head>
+  <body>
+    <canvas id="view" tabindex="-1" aria-label="探索视图，单击锁定鼠标，Esc 释放"></canvas>
+    <div id="immersive-hint">F2 恢复界面　·　O 拍照</div>
+    <div id="reticle" aria-hidden="true"></div>
+    <div id="star-focus" hidden></div>
+    <section id="hud" aria-label="探索仪表">booting…</section>
+    <div id="flight-footer">
+      <div id="help" aria-label="操作提示">单击画面锁定鼠标 · Esc 释放 · H 平视 · WASD 飞行 · C 下降/下潜 · Space 上升 · I 面板</div>
+    </div>
+    <dialog id="galaxy" aria-label="银河导航">
+      <div class="galaxy-view">
+        <canvas id="atlas" aria-label="银河星图，单击选星，滚轮缩放，拖动平移"></canvas>
+        <header><b>深空导航</b> <span id="galaxy-level"></span></header>
+        <footer>单击选星　拖动平移　滚轮缩放　<span style="color:#6ae6cb">● 你的位置</span></footer>
+      </div>
+      <aside>
+        <div class="atlas-row"><small>GALACTIC ATLAS</small><button id="atlas-close">关闭　K</button></div>
+        <h3>探索区域</h3>
+        <button id="atlas-cluster" style="width:100%;margin-bottom:10px">星系团星图 ↗</button>
+        <div class="atlas-row" style="margin-bottom:10px">
+          <button id="atlas-group">星系群</button>
+          <select id="atlas-disk" aria-label="浏览星系"></select>
+        </div>
+        <div class="atlas-picks">
+          <button id="atlas-core">银心</button><button id="atlas-arm">旋臂</button>
+          <button id="atlas-rim">外盘</button><button id="atlas-high">高纬</button>
+        </div>
+        <div class="atlas-row"><button id="atlas-out" aria-label="缩小">−</button>
+          <button id="atlas-reset">全貌</button><button id="atlas-here">附近</button>
+          <button id="atlas-in" aria-label="放大">＋</button></div>
+        <div class="atlas-row" style="margin-top:12px">
+          <input id="atlas-address" aria-label="星区坐标" placeholder="x, y, z" maxlength="40" autocomplete="off"/>
+          <button id="atlas-lookup">定位</button>
+        </div>
+        <hr/>
+        <small>选中恒星</small><h3 id="atlas-star"></h3>
+        <div id="atlas-detail"></div>
+        <button id="atlas-select">设置航向　↵</button>
+        <p>设定后按 P 巡航，按 M 查看天体目录。B 选择母星。步行时先按 F 起飞。</p>
+        <p>合成星系群 · 全景显示抽样恒星，放大后可查看局部星群。浏览时飞行暂停。</p>
+      </aside>
+    </dialog>
+    <dialog id="cluster-atlas" aria-label="星系团导航">
+      <div class="galaxy-view">
+        <canvas id="cluster-map-view" aria-label="星系团星图，单击选择，拖动平移"></canvas>
+        <header><b>星系团星图</b> <span id="cluster-level"></span></header>
+        <footer>单击选择 · 拖动平移　<span style="color:#6ae6cb">● 你的位置</span></footer>
+      </div>
+      <aside>
+        <div class="atlas-row"><small>CLUSTER ATLAS</small><button id="cluster-close">关闭　K</button></div>
+        <h3>深空探索</h3>
+        <div class="atlas-row"><button id="cluster-legacy">本地星系群</button><button id="cluster-here">当前位置</button></div>
+        <div class="atlas-row" style="margin-top:10px"><button id="cluster-back">返回星系团</button><button id="cluster-enter">查看星盘</button></div>
+        <div class="atlas-row" style="margin-top:12px"><input id="cluster-address" aria-label="分区或天体地址" placeholder="分区 x, y, z / ID" maxlength="160" autocomplete="off"/><button id="cluster-lookup">定位</button></div>
+        <p id="cluster-status" role="status"></p>
+        <small>选中恒星</small><h3 id="cluster-star"></h3>
+        <div id="cluster-detail"></div>
+        <button id="cluster-select">设置航向</button>
+        <p>设定后按 P 巡航。合成星系及恒星由当前种子确定性生成；浏览星图不会移动飞船。</p>
+      </aside>
+    </dialog>
+    <div id="flight-tools">
+      <nav aria-label="探索">
+        <button hidden type="button" id="codex-toggle">U 图鉴 0/189</button>
+        <button hidden type="button" id="photo-toggle">O 拍照</button>
+        <button hidden type="button" id="galaxy-toggle">K 深空星图</button>
+        <button hidden type="button" id="catalog-toggle" aria-controls="catalog" aria-expanded="false">M 天体目录</button>
+        <select id="destinations" aria-label="宇宙导航与快速定位"><option value="">宇宙导航（跳转）</option></select>
+      </nav>
+      <div id="target">TARGET</div>
+      <div id="banner"></div>
+      <div id="discovery-toast" aria-live="polite"></div>
+    </div>
+    <div id="scan-pulse" aria-hidden="true"></div>
+    <dialog id="codex-modal" aria-label="万物有灵图鉴">
+      <header class="codex-header">
+        <div class="codex-title-block">
+          <h2>万物有灵 · 宇宙博物图鉴</h2>
+          <small>靠近生物、地貌或异星植物自动收录，或按 Y 触发周边生态扫描脉冲</small>
+        </div>
+        <div class="codex-progress-wrap">
+          <div id="codex-progress-text">已收录 0 / 189（0.0%）</div>
+          <div class="codex-progress-bar"><div id="codex-progress-fill"></div></div>
+        </div>
+        <div class="codex-actions">
+          <button type="button" id="codex-scan-btn">Y 立即扫描</button>
+          <button type="button" id="codex-close">关闭 U</button>
+        </div>
+      </header>
+      <div id="codex-tabs" role="tablist"></div>
+      <div id="codex-grid"></div>
+    </dialog>
+    <div id="photo-grid" hidden aria-hidden="true"></div>
+    <div id="photo-flash" aria-hidden="true"></div>
+    <section id="photo-bar" hidden aria-label="拍照模式控制栏">
+      <div class="photo-sliders">
+        <div class="photo-field">
+          <label for="photo-sun">太阳高度角 <span id="photo-sun-val">30°</span></label>
+          <input id="photo-sun" type="range" min="-12" max="85" step="1" value="30" />
+        </div>
+        <div class="photo-field">
+          <label for="photo-time">时间微调 <span id="photo-time-val">0 min</span></label>
+          <input id="photo-time" type="range" min="-3600" max="3600" step="60" value="0" />
+        </div>
+        <div class="photo-field">
+          <label for="photo-fov">镜头焦距 <span id="photo-fov-val">21mm (60°)</span></label>
+          <input id="photo-fov" type="range" min="10" max="95" step="0.1" value="60" />
+        </div>
+      </div>
+      <div class="photo-toolbar">
+        <span id="photo-status">WASD/鼠标构图 · H 隐藏栏 · Enter 拍照 · O/Esc 退出</span>
+        <div class="photo-btns">
+          <button type="button" id="photo-freeze" aria-pressed="true">时间已冻结</button>
+          <button type="button" id="photo-grid-btn" aria-pressed="false">九宫格 · 关</button>
+          <button type="button" id="photo-hide-btn">隐藏面板 H</button>
+          <button type="button" id="photo-capture-btn">导出高清 PNG</button>
+          <button type="button" id="photo-exit-btn">退出 O</button>
+        </div>
+      </div>
+    </section>
+    <aside hidden id="catalog" aria-label="天体目录">
+      <header><strong id="catalog-title"></strong><button type="button" id="catalog-switch"></button></header>
+      <div id="orbit-panel">
+        <canvas id="orbit-diagram" width="672" height="368" aria-label="轨道位置示意图，点击天体选定目标"></canvas>
+        <button type="button" id="orbit-switch" title="切换恒星与各行星的轨道视图"></button>
+        <small>轨道示意 · 距离压缩</small>
+      </div>
+      <div id="catalog-list"></div>
+      <small>按数字键或点击选定目标　G 对准　P 巡航</small>
+    </aside>
+    <div id="fatal"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

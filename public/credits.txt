@@ -1,0 +1,63 @@
+Universe Explorer / 地形与计算来源
+
+地球局部高程改编自 USGS 3DEP n38w120 (2025-05-15)，结合 NOAA/NOS/NGS GEOID18。
+已裁切、降采样、换算为椭球高并量化。边界与程序化高程混合，其他地区地形、地表材质和气候为合成。
+https://www.usgs.gov/3d-elevation-program
+https://geodesy.noaa.gov/GEOID/GEOID18/
+
+Moon — David E. Smith and the LRO LOLA Team, NASA Goddard Space Flight Center.
+LRO-L-LOLA-4-GDR-V1.0, LDEM_4 V3.0. NASA Planetary Data System.
+Mars — David E. Smith and the MGS MOLA Team, NASA Goddard Space Flight Center.
+MGS-M-MOLA-5-MEGDR-L3-V1.0, MEGR90N000CB.IMG v2.0. NASA Planetary Data System.
+Both products were resampled to 0.5 degree grid posts. Planetary radii were
+converted to surface heights, with averaged pole values and a periodic seam.
+https://pds-geosciences.wustl.edu/
+
+以上衍生数据为游戏演示用途，修改未经来源机构背书，不适用于测绘或导航。
+Solar positions and orientations are approximate. Generated star systems are fictional.
+
+    Astronomy library for JavaScript (browser and Node.js).
+    https://github.com/cosinekitty/astronomy
+
+    MIT License
+
+    Copyright (c) 2019-2023 Don Cross <cosinekitty@gmail.com>
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+The MIT License
+
+Copyright © 2010-2026 three.js authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.

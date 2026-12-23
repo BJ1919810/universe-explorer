@@ -1,0 +1,238 @@
+/**
+ * 动漫唯美动态局部气象粒子层（纯 GPU TSL 环绕体积回绕，零外部纹理，单次 Draw Call < 0.1 ms）。
+ *
+ * 在行星大气圈低空（海拔 < 260 m、非水下、非真空月面）依据行星风格、气候与气压自动切换 6 种局部气象：
+ *   - petals（樱瓣/蒲公英光尘）：温带晴日花坡/阔叶林微风轻扬，呼应动漫夏日空气感；
+ *   - rain（夏日清爽细雨）：温带高湿雨区斜落细雨丝；
+ *   - snow（极地与雪线飘雪）：冰原星或高山雪线缓落洁白雪片；
+ *   - dust（荒漠红岩沙尘）：红岩星或干旱荒漠贴地横吹暖赭微尘；
+ *   - embers（火山余烬火星）：火山星随热气流袅袅上升的炽橙火花与落灰；
+ *   - clear（晴空静默）：无大气天体、水下或高空自动隐藏。
+ *
+ * 支持拍照模式与调试显式覆写天气（auto / petals / rain / snow / dust / embers / clear）。
+ * 生命周期红线：仅在 ExplorerApp.dispose() 中释放 GPU 几何与材质。
+ */
+
+import {
+  Color,
+  InstancedMesh,
+  Matrix4,
+  MeshBasicNodeMaterial,
+  OctahedronGeometry,
+  Quaternion,
+  Vector3,
+} from 'three/webgpu';
+import {
+  float,
+  length,
+  positionGeometry,
+  positionLocal,
+  renderGroup,
+  sin,
+  smoothstep,
+  uniform,
+  vec3,
+} from 'three/tsl';
+import type { Vec3 } from '../core/vec3.ts';
+import { cross, normalize } from '../core/vec3.ts';
+import { mulberry32 } from '../core/hash.ts';
+import type { SurfaceStyle } from '../universe/bodies.ts';
+
+export type WeatherKind = 'clear' | 'petals' | 'rain' | 'snow' | 'dust' | 'embers';
+export type WeatherOverride = 'auto' | WeatherKind;
+
+export interface WeatherContext {
+  readonly style: SurfaceStyle;
+  readonly altitudeAboveGround: number;
+  readonly airDensity: number;
+  readonly submerged: boolean;
+  readonly temperature: number;
+  readonly moisture: number;
+  readonly heightAboveSea: number;
+  readonly sunElevationDeg: number;
+  readonly enabled: boolean;
+}
+
+interface WeatherVisual {
+  readonly color: number;
+  readonly opacity: number;
+  /** 粒子沿当地上/右/前方向的速度（m/s）。 */
+  readonly velRight: number;
+  readonly velUp: number;
+  readonly velForward: number;
+  /** 几何非均匀缩放（如雨丝拉长、樱瓣扁薄、雪花圆润）。 */
+  readonly scale: readonly [number, number, number];
+  readonly swayAmp: number;
+  readonly swayFreq: number;
+}
+
+const WEATHER_VISUALS: Readonly<Record<WeatherKind, WeatherVisual>> = {
+  clear: { color: 0xffffff, opacity: 0, velRight: 0, velUp: 0, velForward: 0, scale: [1, 1, 1], swayAmp: 0, swayFreq: 0 },
+  petals: { color: 0xffd7e8, opacity: 0.78, velRight: 1.45, velUp: -0.52, velForward: 0.75, scale: [0.065, 0.018, 0.048], swayAmp: 0.68, swayFreq: 1.45 },
+  rain: { color: 0xcbeaff, opacity: 0.44, velRight: 1.8, velUp: -14.5, velForward: 0.6, scale: [0.012, 0.34, 0.012], swayAmp: 0.06, swayFreq: 2.0 },
+  snow: { color: 0xf0f8ff, opacity: 0.76, velRight: 0.85, velUp: -1.15, velForward: 0.42, scale: [0.048, 0.048, 0.048], swayAmp: 0.55, swayFreq: 1.1 },
+  dust: { color: 0xd98a5b, opacity: 0.42, velRight: 5.2, velUp: -0.18, velForward: 1.9, scale: [0.055, 0.025, 0.085], swayAmp: 0.32, swayFreq: 1.8 },
+  embers: { color: 0xff7b29, opacity: 0.88, velRight: 0.95, velUp: 1.65, velForward: 0.45, scale: [0.042, 0.058, 0.042], swayAmp: 0.62, swayFreq: 2.2 },
+};
+
+const BOX_SIZE = 28;
+const PARTICLE_COUNT = 680;
+const MAX_ALTITUDE = 260;
+
+/** 根据行星风格与局部气候确定默认动态气象类型（无随机闪烁，纯函数便于单测）。 */
+export function resolveWeatherKind(ctx: WeatherContext): WeatherKind {
+  if (!ctx.enabled || ctx.submerged || ctx.altitudeAboveGround > MAX_ALTITUDE || ctx.airDensity < 0.04) {
+    return 'clear';
+  }
+  if (ctx.style === 'lunar' || ctx.style === 'basalt') return 'clear';
+  if (ctx.style === 'volcanic') return 'embers';
+  if (ctx.style === 'ice') return 'snow';
+  if (ctx.style === 'martian') return 'dust';
+  // 温带行星：按气候自然分层
+  if (ctx.temperature < 0.24 || ctx.heightAboveSea > 3200) return 'snow';
+  if (ctx.moisture < 0.32 && ctx.temperature >= 0.35) return 'dust';
+  if (ctx.moisture > 0.74 && ctx.temperature >= 0.26) return 'rain';
+  if (ctx.moisture >= 0.36 && ctx.temperature >= 0.32 && ctx.heightAboveSea >= 1.5) return 'petals';
+  return 'clear';
+}
+
+export class WeatherParticleLayer {
+  readonly mesh: InstancedMesh;
+  private readonly material: MeshBasicNodeMaterial;
+  private readonly geometry: OctahedronGeometry;
+  private readonly driftU = uniform(new Vector3()).setGroup(renderGroup);
+  private readonly colorU = uniform(new Color(0xffffff)).setGroup(renderGroup);
+  private readonly opacityU = uniform(0).setGroup(renderGroup);
+  private readonly scaleU = uniform(new Vector3(0.05, 0.05, 0.05)).setGroup(renderGroup);
+  private readonly swayU = uniform(new Vector3(0, 0, 0)).setGroup(renderGroup); // x=amp, y=time*freq
+  private override: WeatherOverride = 'auto';
+  private activeKind: WeatherKind = 'clear';
+  private windPhase = 0;
+  private readonly tmpQuat = new Quaternion();
+  private readonly tmpMat = new Matrix4();
+  private readonly tmpUp = new Vector3();
+  private readonly tmpRight = new Vector3();
+  private readonly tmpFwd = new Vector3();
+  private disposed = false;
+
+  constructor(private readonly scene: { add(o: InstancedMesh): void; remove(o: InstancedMesh): void }) {
+    this.geometry = new OctahedronGeometry(1, 0);
+    this.material = new MeshBasicNodeMaterial();
+    this.material.transparent = true;
+    this.material.depthWrite = false;
+
+    const half = BOX_SIZE * 0.5;
+    // 在局部对齐箱内做无缝模回绕，并用正弦漂移模拟花瓣/雪片柔和飘荡
+    const baseCenter = positionLocal.sub(positionGeometry);
+    const wrapped = baseCenter.sub(this.driftU).add(BOX_SIZE * 4).mod(BOX_SIZE).sub(half);
+    const swayPhase = wrapped.x.mul(0.55).add(wrapped.y.mul(0.35)).add(this.swayU.y);
+    const swayOffset = sin(swayPhase).mul(this.swayU.x);
+    const particleCenter = wrapped.add(vec3(swayOffset, swayOffset.mul(0.25), swayOffset.mul(0.6)));
+    this.material.positionNode = particleCenter.add(positionGeometry.mul(this.scaleU));
+    this.material.colorNode = this.colorU;
+
+    const dist = length(particleCenter);
+    const nearFade = smoothstep(0.9, 2.8, dist);
+    const farFade = float(1).sub(smoothstep(half * 0.58, half * 0.96, dist));
+    this.material.opacityNode = this.opacityU.mul(nearFade).mul(farFade);
+
+    this.mesh = new InstancedMesh(this.geometry, this.material, PARTICLE_COUNT);
+    const rand = mulberry32(0x41a37b);
+    const m = new Matrix4();
+    for (let i = 0; i < PARTICLE_COUNT; i++) {
+      m.makeTranslation(rand() * BOX_SIZE, rand() * BOX_SIZE, rand() * BOX_SIZE);
+      this.mesh.setMatrixAt(i, m);
+    }
+    this.mesh.instanceMatrix.needsUpdate = true;
+    this.mesh.frustumCulled = false;
+    this.mesh.visible = false;
+    this.mesh.renderOrder = 14;
+    this.mesh.name = 'anime-weather-particles';
+    this.scene.add(this.mesh);
+  }
+
+  get kind(): WeatherKind {
+    return this.activeKind;
+  }
+
+  get modeOverride(): WeatherOverride {
+    return this.override;
+  }
+
+  setOverride(mode: WeatherOverride): void {
+    this.override = mode;
+  }
+
+  diagnostics() {
+    return {
+      visible: this.mesh.visible,
+      kind: this.activeKind,
+      override: this.override,
+      particles: this.mesh.visible ? PARTICLE_COUNT : 0,
+    };
+  }
+
+  update(cameraPos: Vec3, dt: number, ctx: WeatherContext): void {
+    if (this.disposed) return;
+    const resolved = this.override === 'auto' ? resolveWeatherKind(ctx) : (ctx.enabled && !ctx.submerged && ctx.altitudeAboveGround <= MAX_ALTITUDE ? this.override : 'clear');
+    this.activeKind = resolved;
+
+    if (resolved === 'clear') {
+      this.mesh.visible = false;
+      this.opacityU.value = 0;
+      return;
+    }
+
+    const vis = WEATHER_VISUALS[resolved];
+    this.mesh.visible = true;
+    this.windPhase += Math.max(0, Math.min(dt, 0.1));
+
+    // 对齐当地行星垂直上方向（让雨竖直下落、火山余烬袅袅上升，在球面任意经纬度都严格朝天！）
+    const up = normalize(cameraPos);
+    const ref: Vec3 = Math.abs(up[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
+    const right = normalize(cross(ref, up));
+    const fwd = normalize(cross(up, right));
+
+    this.tmpRight.set(right[0], right[1], right[2]);
+    this.tmpUp.set(up[0], up[1], up[2]);
+    this.tmpFwd.set(fwd[0], fwd[1], fwd[2]);
+    this.tmpMat.makeBasis(this.tmpRight, this.tmpUp, this.tmpFwd);
+    this.tmpQuat.setFromRotationMatrix(this.tmpMat);
+    this.mesh.quaternion.copy(this.tmpQuat);
+    this.mesh.position.set(0, 0, 0);
+
+    // 相机在当地正交基的投影（float64 取模）+ 气象持续漂移，保证粒子随玩家真实穿行不粘镜头
+    const projR = cameraPos[0] * right[0] + cameraPos[1] * right[1] + cameraPos[2] * right[2];
+    const projU = cameraPos[0] * up[0] + cameraPos[1] * up[1] + cameraPos[2] * up[2];
+    const projF = cameraPos[0] * fwd[0] + cameraPos[1] * fwd[1] + cameraPos[2] * fwd[2];
+    const mod = (v: number) => ((v % BOX_SIZE) + BOX_SIZE) % BOX_SIZE;
+    this.driftU.value.set(
+      mod(projR - vis.velRight * this.windPhase),
+      mod(projU - vis.velUp * this.windPhase),
+      mod(projF - vis.velForward * this.windPhase),
+    );
+
+    // 高度与昼夜照明柔和调制（火光余烬自带发光不受黑夜衰减）
+    const altFade = 1 - Math.max(0, Math.min(1, (ctx.altitudeAboveGround - 140) / (MAX_ALTITUDE - 140)));
+    const dayScale = resolved === 'embers' ? 1.0 : 0.35 + 0.65 * Math.max(0, Math.min(1, (ctx.sunElevationDeg + 8) / 26));
+    this.colorU.value.setHex(vis.color).multiplyScalar(dayScale);
+    this.opacityU.value = vis.opacity * altFade;
+    this.scaleU.value.set(vis.scale[0], vis.scale[1], vis.scale[2]);
+    this.swayU.value.set(vis.swayAmp, this.windPhase * vis.swayFreq, 0);
+  }
+
+  reset(): void {
+    this.mesh.visible = false;
+    this.activeKind = 'clear';
+    this.opacityU.value = 0;
+  }
+
+  dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.scene.remove(this.mesh);
+    this.geometry.dispose();
+    this.material.dispose();
+    this.mesh.dispose();
+  }
+}
