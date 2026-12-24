@@ -35,7 +35,7 @@ export const SHADOW_MAP_SIZE = 2048;
  * 而几何在原点附近 —— 阴影贴图里没有任何几何，于是「接线全对、画面零变化」。
  * 现在一律用渲染空间坐标，距离也就可以收到 1.5 km，深度精度反而更好。
  */
-const SHADOW_DISTANCE = 1_500;
+const SHADOW_DISTANCE = 2_200;
 
 // three r187 ShadowNode.setupShadowFilter 只测 z <= 1。反向深度下，远裁面外的
 // 接收点 z < 0，和清空值 0 比较也会判成全暗，投出整个正交视锥的轮廓。
@@ -82,7 +82,7 @@ export const createSunShadow = (intensity: number): SunShadow => {
   // SHADOW_DISTANCE ± 地形起伏投影 附近，因此取一个紧凑的区间，
   // 让深度精度集中在真正有几何的地方（行星尺度上的大区间会导致 z-fighting）。
   cam.near = 120;
-  cam.far = SHADOW_DISTANCE + 900;
+  cam.far = SHADOW_DISTANCE + 1_600;
   // 法线偏移：按纹素尺寸沿法线推出，避免自阴影条纹
   light.shadow.bias = -0.65 * (2 * SHADOW_RADIUS / SHADOW_MAP_SIZE) / (cam.far - cam.near);
   light.shadow.normalBias = 0.85 * (2 * SHADOW_RADIUS / SHADOW_MAP_SIZE);
@@ -90,6 +90,10 @@ export const createSunShadow = (intensity: number): SunShadow => {
 
   const sunPos = new Vector3();
   const targetPos = new Vector3();
+  const lightDir = new Vector3();
+  const lightRight = new Vector3();
+  const lightUp = new Vector3();
+  const refAxis = new Vector3();
 
   const update = (
     feetRenderSpace: readonly [number, number, number],
@@ -98,26 +102,33 @@ export const createSunShadow = (intensity: number): SunShadow => {
   ): void => {
     // Spend texels on the walkable area at low altitude. Biases scale with
     // the texel and depth extents so a small boulder casts a contact shadow.
-    const radius = Math.min(SHADOW_RADIUS, Math.max(145, altitude*2.5));
+    const radius = Math.min(SHADOW_RADIUS, Math.max(145, altitude * 2.5));
+    const texel = (2 * radius) / SHADOW_MAP_SIZE;
     if (cam.right !== radius) {
       cam.left = cam.bottom = -radius;
       cam.right = cam.top = radius;
-      const texel = 2 * radius / SHADOW_MAP_SIZE;
       light.shadow.normalBias = 0.85 * texel;
-      light.shadow.bias = -0.65 * texel / (cam.far - cam.near);
-      light.shadow.radius = 1.35 + 0.65 * radius / SHADOW_RADIUS;
+      light.shadow.bias = (-0.65 * texel) / (cam.far - cam.near);
+      light.shadow.radius = 1.35 + (0.65 * radius) / SHADOW_RADIUS;
       cam.updateProjectionMatrix();
     }
-    // 阴影相机跟随玩家脚下的地表点：目标点 = 脚下地表点，
-    // 光源 = 目标点 + 太阳方向 × SHADOW_DISTANCE。
-    //
-    // 渲染原点是相机，脚下目标点必须先在 CPU 侧减去相机位置。
+    // Snap shadow camera center to texel increments in light space to stop edge swimming.
+    lightDir.set(sunDir[0], sunDir[1], sunDir[2]).normalize();
+    refAxis.set(0, Math.abs(lightDir.y) < 0.9 ? 1 : 0, Math.abs(lightDir.y) < 0.9 ? 0 : 1);
+    lightRight.crossVectors(refAxis, lightDir).normalize();
+    lightUp.crossVectors(lightDir, lightRight).normalize();
+
     targetPos.set(feetRenderSpace[0], feetRenderSpace[1], feetRenderSpace[2]);
-    sunPos.set(
-      feetRenderSpace[0] + sunDir[0] * SHADOW_DISTANCE,
-      feetRenderSpace[1] + sunDir[1] * SHADOW_DISTANCE,
-      feetRenderSpace[2] + sunDir[2] * SHADOW_DISTANCE,
-    );
+    const uCoord = Math.round(targetPos.dot(lightRight) / texel) * texel;
+    const vCoord = Math.round(targetPos.dot(lightUp) / texel) * texel;
+    const wCoord = targetPos.dot(lightDir);
+    targetPos
+      .copy(lightRight)
+      .multiplyScalar(uCoord)
+      .addScaledVector(lightUp, vCoord)
+      .addScaledVector(lightDir, wCoord);
+
+    sunPos.copy(targetPos).addScaledVector(lightDir, SHADOW_DISTANCE);
     light.target.position.copy(targetPos);
     light.target.updateMatrixWorld();
     light.position.copy(sunPos);

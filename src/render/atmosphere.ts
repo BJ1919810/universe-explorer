@@ -91,6 +91,10 @@ export interface AtmosphereNodes {
   readonly rayleigh: UniformNode<'vec3'>;
   readonly sunIntensity: UniformNode<'float'>;
   readonly time: UniformNode<'float'>;
+  readonly axisScaleY: UniformNode<'float'>;
+  readonly topAxisScaleY: UniformNode<'float'>;
+  readonly allowFastSolar: UniformNode<'float'>;
+  setShape(shape: BodyShape, height: number, temperate?: boolean): void;
   /** 返回 vec4(L_scatter.rgb, ∫ρ ds)。 */
   readonly scatter: (
     o: Node<'vec3'>,
@@ -122,16 +126,28 @@ export const createAtmosphereNodes = (params: AtmosphereParams, shape?: BodyShap
   const density = (height: Node<'float'>): Node<'float'> =>
     exp(max(height, scaleHeight.mul(-4)).div(scaleHeight.negate()));
 
-  // S 将椭球变为半径 a 的球。光线的 t、dt 仍为真实米，S*d 不能归一化。
+  // S 将椭球变为半径 a 的球。通过 renderGroup uniform 统一球体与椭球着色器图，
+  // 从而在出生星球(sphere)→地球(oblate)切换时直接复用已编译的 WebGPU 管线。
   const oblate = shape?.kind === 'oblate' ? shape : undefined;
-  const s = oblate === undefined ? 1 : oblate.a / oblate.b;
-  const topS = oblate === undefined ? 1 : (oblate.a + params.height) / (oblate.b + params.height);
-  const scaled = (p: Node<'vec3'>, y: number) => y === 1 ? p : p.mul(vec3(1, y, 1));
+  const axisScaleY = uniform(oblate === undefined ? 1 : oblate.a / oblate.b).setGroup(renderGroup);
+  const topAxisScaleY = uniform(oblate === undefined ? 1 : (oblate.a + params.height) / (oblate.b + params.height)).setGroup(renderGroup);
+  const allowFastSolar = uniform(temperate && !oblate ? 1 : 0).setGroup(renderGroup);
+  let activeShape: BodyShape | undefined = shape;
+  const setShape = (nextShape: BodyShape, height: number, nextTemperate = temperate): void => {
+    activeShape = nextShape;
+    const nextOblate = nextShape.kind === 'oblate' ? nextShape : undefined;
+    const yRatio = nextOblate === undefined ? 1 : nextOblate.a / nextOblate.b;
+    axisScaleY.value = yRatio;
+    topAxisScaleY.value = nextOblate === undefined ? 1 : (nextOblate.a + height) / (nextOblate.b + height);
+    allowFastSolar.value = nextTemperate && !nextOblate ? 1 : 0;
+    clouds.metricY.value = yRatio;
+  };
+  const scaled = (p: Node<'vec3'>, y: Node<'float'>) => p.mul(vec3(1, y, 1));
   // 一阶有符号距离 (|S p| - a) / |∇ |S p||，仅用于公里尺度的大气密度积分。
   const heightAboveSurface = (p: Node<'vec3'>) => {
     const r = length(p);
     const h = r.sub(planetRadius);
-    return s === 1 ? h : h.mul(r).div(max(length(scaled(p, s)), 1));
+    return h.mul(r).div(max(length(scaled(p, axisScaleY)), 1));
   };
 
   const scatter = Fn(
@@ -140,8 +156,8 @@ export const createAtmosphereNodes = (params: AtmosphereParams, shape?: BodyShap
       // od：沿视线的 ∫ρ ds（无量纲密度 × 长度），用于透过率。
       const od = float(0).toVar();
       // 天空和地表共用大气入口。正交投影求半弦，避免从行星际距离的两个平方中相减。
-      const topO = scaled(o, topS);
-      const topD = scaled(d, topS);
+      const topO = scaled(o, topAxisScaleY);
+      const topD = scaled(d, topAxisScaleY);
       const a = dot(topD, topD);
       const closest = dot(topO, topD).negate().div(a);
       const offset = topO.add(topD.mul(closest));
@@ -149,8 +165,8 @@ export const createAtmosphereNodes = (params: AtmosphereParams, shape?: BodyShap
       const start = max(t0, closest.sub(halfChord));
       const end = min(t1, closest.add(halfChord));
       const span = max(end.sub(start), 0);
-      const from = scaled(o.add(d.mul(start)), s);
-      const stepDir = scaled(d, s);
+      const from = scaled(o.add(d.mul(start)), axisScaleY);
+      const stepDir = scaled(d, axisScaleY);
       const to = from.add(stepDir.mul(span));
       // 覆盖完整路径，向低空一端集中样本。两端等高时退化成均匀采样。
       const bias = clamp(length(to).sub(length(from)).div(scaleHeight.mul(4)), -1, 1);
@@ -161,15 +177,15 @@ export const createAtmosphereNodes = (params: AtmosphereParams, shape?: BodyShap
         float(1+g*g).sub(mu.mul(2*g)).max(0.001).pow(1.5));
       // Daylight exposure of the molecular sky near the surface. Keep low
       // sun, aerosols and the orbital limb on their original exposure.
-      const daylight=smoothstep(0.04,0.52,dot(normalize(scaled(o,s)),sunDirection));
-      const low=float(1).sub(smoothstep(10000,65000,heightAboveSurface(scaled(o,s))));
+      const daylight=smoothstep(0.04,0.52,dot(normalize(scaled(o,axisScaleY)),sunDirection));
+      const low=float(1).sub(smoothstep(10000,65000,heightAboveSurface(scaled(o,axisScaleY))));
       // Local sky fill falls off with the density of the air over
       // the camera. A high observer sees the illuminated column below.
-      const observerH=max(0,heightAboveSurface(scaled(o,s))).div(scaleHeight);
+      const observerH=max(0,heightAboveSurface(scaled(o,axisScaleY))).div(scaleHeight);
       const nearSky=float(1).sub(smoothstep(0.5,3,observerH));
       const gain=temperate ? mix(vec3(2.5),vec3(0.84,2.56,5.65),nearSky) : vec3(2.5);
       const phaseCoeff=rayleigh.mul(phase).mul(gain.mul(daylight.mul(low)).add(1)).add(mie.mul(aerosolPhase));
-      const sun = scaled(sunDirection, s);
+      const sun = scaled(sunDirection, axisScaleY);
       const sunA = dot(sun, sun);
       const sunHeight = scaleHeight.mul(6);
 
@@ -198,8 +214,9 @@ export const createAtmosphereNodes = (params: AtmosphereParams, shape?: BodyShap
         const cosine=b.div(length(p).mul(sunA.sqrt()));
         const k=scaleHeight.div(length(p)).mul(float(1).sub(cosine.mul(cosine)))
           .div(cosine.mul(cosine).max(0.0001));
-        const fast=temperate && !oblate ? smoothstep(0.19,0.28,cosine)
-          .mul(float(1).sub(smoothstep(0.02,0.04,k))) : float(0);
+        const fast=smoothstep(0.19,0.28,cosine)
+          .mul(float(1).sub(smoothstep(0.02,0.04,k)))
+          .mul(allowFastSolar);
         If(fast.lessThan(1),()=>{
           Loop(SUN_STEPS, ({ i: j }) => {
             const v = float(j).add(0.5).div(SUN_STEPS);
@@ -236,7 +253,7 @@ export const createAtmosphereNodes = (params: AtmosphereParams, shape?: BodyShap
   function transport(d:Node<'vec3'>, limit:Node<'float'>, strength:Node<'float'>, surface=true, skipClouds?:Node<'float'>) {
     const o=cameraPlanetPos;
     const air=scatter(o,d,float(0),limit);
-    const u=scaled(o,topS), v=scaled(d,topS);
+    const u=scaled(o,topAxisScaleY), v=scaled(d,topAxisScaleY);
     const a=dot(v,v);
     const closest=dot(u,v).negate().div(a);
     const offset=u.add(v.mul(closest));
@@ -287,7 +304,8 @@ export const createAtmosphereNodes = (params: AtmosphereParams, shape?: BodyShap
   }
 
   return {
-    shape, clouds, transport,
+    get shape() { return activeShape; },
+    clouds, transport,
     cameraPlanetPos,
     sunDirection,
     stellarTint,
@@ -297,6 +315,10 @@ export const createAtmosphereNodes = (params: AtmosphereParams, shape?: BodyShap
     rayleigh,
     sunIntensity,
     time,
+    axisScaleY,
+    topAxisScaleY,
+    allowFastSolar,
+    setShape,
     scatter,
     transmittance,
   };
@@ -304,12 +326,15 @@ export const createAtmosphereNodes = (params: AtmosphereParams, shape?: BodyShap
 
 /** Camera-centred background. The analytic ray interval, not the sphere
  * triangles, defines the top of the atmosphere. The sun remains in space. */
+export type AuroraMode = 'none' | 'ice' | 'polar';
+
 export const createSkyMesh = (
   nodes: AtmosphereNodes,
   bodyRadius: number,
   atmosphereHeight: number,
-  iceAurora = false,
+  auroraMode: boolean | AuroraMode = false,
 ): Mesh => {
+  const mode: AuroraMode = auroraMode === true ? 'ice' : auroraMode === false ? 'none' : auroraMode;
   const shape = nodes.shape ?? { kind: 'sphere', radius: bodyRadius };
   const [Ra] = shellAxes(shape, atmosphereHeight);
   nodes.planetRadius.value = Ra - atmosphereHeight;
@@ -329,7 +354,7 @@ export const createSkyMesh = (
   const {radiance,transmission:T}=nodes.transport(d,tExit,float(1),false);
   // The actual primary and moons are drawn behind the atmosphere. Preserve
   // resolved bodies through clear air and attenuate all of them under clouds.
-  if (iceAurora) {
+  if (mode !== 'none') {
     // Polar curtains follow local azimuth. Sampling the 3D horizontal
     // vector avoids seams at the poles and keeps rays vertical on slopes.
     const up = normalize(o);
@@ -353,9 +378,15 @@ export const createSkyMesh = (
     const density = smoothstep(-0.61, 0.56, mx_noise_float(direction.mul(1.7).add(drift.mul(0.1))));
     const altMask = smoothstep(0.02, 0.14, elev).mul(float(1).sub(smoothstep(0.42, 0.82, elev)))
       .mul(density.mul(0.7).add(0.30));
-    const nearSurface = float(1).sub(smoothstep(45_000, 220_000, length(o).sub(nodes.planetRadius)));
+    const oblateAlt = length(o.mul(vec3(1, nodes.axisScaleY, 1))).sub(nodes.planetRadius);
+    const nearSurface = float(1).sub(smoothstep(45_000, 220_000, oblateAlt));
     const sunMu = dot(up, nodes.sunDirection);
-    const twilightBoost = float(1.30).mul(float(1).sub(smoothstep(-0.04, 0.27, sunMu)));
+    const twilightBoost = mode === 'polar'
+      ? float(1.15).mul(float(1).sub(smoothstep(-0.08, 0.04, sunMu)))
+      : float(1.30).mul(float(1).sub(smoothstep(-0.04, 0.27, sunMu)));
+    const latMask = mode === 'polar'
+      ? smoothstep(0.68, 0.86, abs(dot(up, nodes.clouds.spinAxis)))
+      : float(1);
 
     const hGrad = smoothstep(-0.018, 0.126, elev.sub(baseA));
     const upperCol = mix(vec3(0.08, 0.78, 1.05), vec3(0.46, 0.18, 0.92), smoothstep(0.26, 0.56, elev));
@@ -365,6 +396,7 @@ export const createSkyMesh = (
       .mul(rays)
       .mul(altMask)
       .mul(twilightBoost)
+      .mul(latMask)
       .mul(nearSurface);
     material.colorNode = radiance.add(aurora);
     const auroraLum = clamp(dot(aurora, vec3(0.25, 0.60, 0.15)), 0, 0.52);
@@ -396,6 +428,10 @@ export const updateAtmosphere = (
   const windAngle = -(time * 22) / rPlanet;
   const microConvect = ((time * 0.65) % 5200 + 5200) % 5200;
   nodes.clouds.wind.value.set(Math.cos(windAngle), Math.sin(windAngle), microConvect);
+  const sRatio = nodes.axisScaleY.value;
+  const camAlt = Math.hypot(cameraPlanetPos[0], cameraPlanetPos[1] * sRatio, cameraPlanetPos[2]) - rPlanet;
+  const ot = Math.max(0, Math.min(1, (camAlt - 14_000) / (140_000 - 14_000)));
+  nodes.clouds.shadowOrbit.value = ot * ot * (3 - 2 * ot);
 };
 
 /** 释放天空壳资源。 */

@@ -12,7 +12,7 @@
 
 import { Group, InstancedMesh, Matrix4, Quaternion, Vector3 } from 'three/webgpu';
 import { add, distance, normalize, scale, sub, type Vec3 } from '../../core/vec3.ts';
-import { type BodyShape, surfacePoint } from '../../planet/shape.ts';
+import { type BodyShape, surfaceCoordinates, surfacePoint } from '../../planet/shape.ts';
 import { AssetStore, type AssetHandle } from './assetStore.ts';
 import { GlbLoader, type GlbBatch, type LoadedGlb } from './glbAsset.ts';
 import { pilotKey } from './pilotCatalog.ts';
@@ -102,6 +102,7 @@ export class CoralReefLayer {
   private anchorDir: Vec3 | null = null;
   private anchorPos: Vec3 | null = null;
   private anchorGroundKey: string | null | undefined = undefined;
+  private anchorDensityScale: number | undefined = undefined;
   private placements: ReefPlacement[] = [];
   private generation = 0;
   private disposed = false;
@@ -119,7 +120,7 @@ export class CoralReefLayer {
       },
       dispose: (_key, resource) => resource.dispose(),
       measure: (resource) => resource.gpuBytes,
-      maxIdle: 0,
+      maxIdle: 24,
     });
     this.root.name = 'atlas-coral-reef-streaming';
     this.root.visible = false;
@@ -164,19 +165,23 @@ export class CoralReefLayer {
       return;
     }
 
-    const dir = normalize(cameraPos);
+    const dir = surfaceCoordinates(ground.shape, cameraPos).dir;
     const seaPos = surfacePoint(ground.shape, dir, ground.seaLevel);
 
+    const densityScale = ground.densityScale ?? 1;
+    const densityChanged = this.anchorDensityScale !== undefined && Math.abs(densityScale - this.anchorDensityScale) > 0.05;
     const groundRefined = ground.groundKey !== undefined && ground.groundKey !== this.anchorGroundKey;
     const distFromAnchor = this.anchorPos === null ? Infinity : distance(seaPos, this.anchorPos);
     const needsRebuild =
       this.anchorDir === null ||
       this.anchorPos === null ||
+      densityChanged ||
       (speed <= FAST_PAUSE_SPEED && (groundRefined || distFromAnchor > RECENTER_DIST));
 
     if (needsRebuild) {
       this.anchorPos = seaPos;
       this.anchorGroundKey = ground.groundKey;
+      this.anchorDensityScale = densityScale;
       this.rebuildAround(dir, seaPos, ground);
     }
 
@@ -199,18 +204,16 @@ export class CoralReefLayer {
     this.anchorDir = centerDir;
     const { t1, t2 } = localTangentBasis(centerDir);
 
-    const list: ReefPlacement[] = [];
-    const largePlaced: Array<{ pos: Vec3; radius: number }> = [];
+    const candidates: Array<{ dist: number; item: ReefPlacement; isLarge: boolean; minClear: number }> = [];
     const R = Math.hypot(centerPos[0], centerPos[1], centerPos[2]);
     const eps = 1.2 / Math.max(1000, R);
     const densityScale = ground.densityScale ?? 1;
     const maxBudget = Math.max(80, Math.min(MAX_INSTANCES, Math.round(MAX_INSTANCES * densityScale)));
 
-    // 世界固定 Cube-Sphere 格点：所有珊瑚/巨藻/热泉永久扎根在海床坐标，绝不随相机漂移
+    // 世界固定 Cube-Sphere 格点：所有珊瑚/巨藻/热泉永久扎根在海床坐标，按距离排序后再限流杜绝北/东侧截断。
     visitWorldGridCells(ground.shape, centerDir, STREAM_RADIUS, CELL_STEP, ({ face, ix, iy, step }) => {
-      if (list.length >= maxBudget) return false;
       const count = 1 + Math.floor(worldCellHash(face, ix, iy, 17) * 2.4);
-      for (let k = 0; k < count && list.length < maxBudget; k++) {
+      for (let k = 0; k < count; k++) {
         const jx = 0.08 + worldCellHash(face, ix, iy, 41 + k * 7) * 0.84;
         const jy = 0.08 + worldCellHash(face, ix, iy, 67 + k * 13) * 0.84;
         const dir = worldCellDir(face, ix, iy, jx, jy, step);
@@ -235,18 +238,7 @@ export class CoralReefLayer {
         if (chosen === null) continue;
 
         const isLarge = LARGE_REEF.has(chosen.id);
-        if (isLarge) {
-          const minClear = chosen.id === 'swim-through' ? 9.5 : chosen.id === 'kelp' ? 4.5 : 5.5;
-          let overlap = false;
-          for (const p of largePlaced) {
-            if (distance(pos, p.pos) < Math.max(minClear, p.radius)) {
-              overlap = true;
-              break;
-            }
-          }
-          if (overlap) continue;
-          largePlaced.push({ pos, radius: minClear });
-        }
+        const minClear = chosen.id === 'swim-through' ? 9.5 : chosen.id === 'kelp' ? 4.5 : 5.5;
 
         const sRand = worldCellHash(face, ix, iy, 193 + k * 31);
         const yaw = worldCellHash(face, ix, iy, 229 + k * 37) * Math.PI * 2;
@@ -262,9 +254,33 @@ export class CoralReefLayer {
           ? dir
           : normalize(sub(sub(dir, scale(t1, dx * 0.45)), scale(t2, dy * 0.45)));
 
-        list.push({ species: chosen.id, lod: chosen.lod, worldPos: pos, normal, yaw, scale: scl });
+        candidates.push({
+          dist,
+          isLarge,
+          minClear,
+          item: { species: chosen.id, lod: chosen.lod, worldPos: pos, normal, yaw, scale: scl },
+        });
       }
     });
+
+    candidates.sort((a, b) => a.dist - b.dist);
+    const list: ReefPlacement[] = [];
+    const largePlaced: Array<{ pos: Vec3; radius: number }> = [];
+    for (const c of candidates) {
+      if (list.length >= maxBudget) break;
+      if (c.isLarge) {
+        let overlap = false;
+        for (const p of largePlaced) {
+          if (distance(c.item.worldPos, p.pos) < Math.max(c.minClear, p.radius)) {
+            overlap = true;
+            break;
+          }
+        }
+        if (overlap) continue;
+        largePlaced.push({ pos: c.item.worldPos, radius: c.minClear });
+      }
+      list.push(c.item);
+    }
 
     this.placements = list;
     this.syncMeshes();
@@ -307,12 +323,25 @@ export class CoralReefLayer {
 
   private syncMeshes(): void {
     const grouped = new Map<string, ReefPlacement[]>();
+    const requestedKeys = new Set<string>();
     for (const p of this.placements) {
-      const k = pilotKey(p.species, p.lod);
-      let arr = grouped.get(k);
+      const desired = pilotKey(p.species, p.lod);
+      requestedKeys.add(desired);
+      let renderKey = desired;
+      if (!this.layers.has(desired)) {
+        // Keep loaded L1/L0 fallback visible while higher-detail L0 loads to eliminate coral blink-out.
+        for (const fb of [1, 0]) {
+          const fk = pilotKey(p.species, fb);
+          if (this.layers.has(fk)) {
+            renderKey = fk;
+            break;
+          }
+        }
+      }
+      let arr = grouped.get(renderKey);
       if (!arr) {
         arr = [];
-        grouped.set(k, arr);
+        grouped.set(renderKey, arr);
       }
       arr.push(p);
     }
@@ -324,14 +353,16 @@ export class CoralReefLayer {
           m.count = 0;
           m.visible = false;
         }
-        layer.idleRebuilds++;
-        if (layer.idleRebuilds >= IDLE_EVICT_REBUILDS) {
-          for (const m of layer.meshes) {
-            this.root.remove(m);
-            m.dispose();
+        if (!requestedKeys.has(k)) {
+          layer.idleRebuilds++;
+          if (layer.idleRebuilds >= IDLE_EVICT_REBUILDS) {
+            for (const m of layer.meshes) {
+              this.root.remove(m);
+              m.dispose();
+            }
+            layer.handle.release();
+            this.layers.delete(k);
           }
-          layer.handle.release();
-          this.layers.delete(k);
         }
         continue;
       }
@@ -339,7 +370,7 @@ export class CoralReefLayer {
       this.applyTransforms(layer.meshes, items);
     }
 
-    for (const [k] of grouped) {
+    for (const k of requestedKeys) {
       if (this.layers.has(k) || this.loading.has(k)) continue;
       if (!ATLAS_EXTRA_BY_KEY.has(k)) continue;
       this.loading.add(k);
@@ -406,6 +437,7 @@ export class CoralReefLayer {
     this.anchorDir = null;
     this.anchorPos = null;
     this.anchorGroundKey = undefined;
+    this.anchorDensityScale = undefined;
     this.placements = [];
     this.root.visible = false;
     for (const layer of this.layers.values()) {

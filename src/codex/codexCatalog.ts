@@ -155,7 +155,7 @@ const SPECIFIC_META: Readonly<Record<string, MetaOverride>> = {
   obsidian: {
     habitat: '火山星与低重力岩星',
     summary: '急速冷却形成的棱面黑曜石尖林，斜阳下泛出冷峻玻璃光泽。',
-    hint: '在火山星 0002（V16）或低重力异星（LunarGrove）近景探索。',
+    hint: '在火山星 0002（V16）近景探索。',
     accent: '#5c5899',
     recommendedPreset: 'V16',
   },
@@ -186,11 +186,11 @@ function defaultMeta(id: string, label: string, category: CodexCategory): MetaOv
     }
     if (LUNAR_IDS.has(id)) {
       return {
-        habitat: '低重力异星 / 火山星',
+        habitat: '火山星 / 岩质异星',
         summary: `高速天体撞击遗留的「${label}」环状盆地结构，清晰记录地壳演化史。`,
-        hint: '前往「低重力异星 · 浮囊奇林（LunarGrove）」或火山星 0002（V16）探索。',
+        hint: '前往火山星 0002（V16）或其他恒星系的程序化岩质卫星探索。',
         accent: '#a7b4c9',
-        recommendedPreset: 'LunarGrove',
+        recommendedPreset: 'V16',
       };
     }
     return {
@@ -223,11 +223,10 @@ function defaultMeta(id: string, label: string, category: CodexCategory): MetaOv
     }
     if (LUNAR_IDS.has(id)) {
       return {
-        habitat: '低重力异星',
+        habitat: '程序化低重力异星卫星',
         summary: `依托低重力环境舒展庞大伞叶与气囊结构的奇异生命「${label}」。`,
-        hint: '前往「低重力异星 · 浮囊奇林（LunarGrove）」近地面漫步观察。',
+        hint: '点击下方按钮直接设定邻近程序化岩质卫星为航向，或按 K 在星图中选择（太阳系月球与月脊预设保持纯净月貌）。',
         accent: '#9f87ff',
-        recommendedPreset: 'LunarGrove',
       };
     }
     return {

@@ -69,6 +69,7 @@ interface ProxyState {
   readonly sharedHalo?: SharedHaloGeometry;
   readonly resolved: { value: number };
   readonly wind: { value: Vector2 };
+  readonly stellarTint: { value: Vector3 };
   readonly radius: number;
   readonly ringShadow?: { value: number };
   readonly hasGlobeMap?: { value: number };
@@ -160,10 +161,10 @@ function resolveAtmospherePalette(body: BodyDefinition): AtmospherePalette {
     case 'temperate':
     default:
       return {
-        inner: 0x52d6ff,
-        core: 0xd9f6ff,
-        outer: 0x1652a8,
-        nightRim: 0x2a66ad,
+        inner: 0x3b96f2,
+        core: 0xdaf0ff,
+        outer: 0x164ea8,
+        nightRim: 0x1f4c8f,
       };
   }
 }
@@ -216,19 +217,38 @@ function buildBaseSurfaceNode(body: BodyDefinition, field?: SharedHaloGeometry['
       smoothstep(-0.17, 0.56, level));
   }
 
+  if (body.surfaceStyle === 'volcanic') {
+    const p = normalize(positionLocal);
+    const phase = uniform((deriveSeed(body.id, 'lava') % 1000) * 0.00628);
+    const warp = mx_noise_float(p.mul(12).add(phase));
+    const ridge = mx_noise_float(p.mul(22).add(warp.mul(0.8))).abs();
+    const vein = float(1).sub(smoothstep(0.015, 0.095, ridge));
+    const crust = mix(color(0x161215), color(0x362b2c), smoothstep(-0.35, 0.45, mx_noise_float(p.mul(4.5).add(phase))));
+    return mix(crust, color(0xf05c18), vein.mul(0.75));
+  }
+  if (body.surfaceStyle === 'temperate' || !body.surfaceStyle) {
+    // Realistic fallback before the 192x96 globe preview arrives (dark ocean + muted continents, never flat cyan).
+    const p = normalize(positionLocal);
+    const phase = uniform((deriveSeed(body.id, 'continents') % 1000) * 0.00628);
+    const cont = mx_noise_float(p.mul(2.1).add(phase))
+      .add(mx_noise_float(p.mul(5.2).sub(phase)).mul(0.45));
+    const land = smoothstep(0.02, 0.22, cont);
+    const ocean = color(0x0c3160);
+    const biome = mix(color(0x3a6b48), color(0x9b8d63), smoothstep(0.15, 0.55, mx_noise_float(p.mul(4.3).add(phase))));
+    return mix(ocean, biome, land);
+  }
   const baseHex =
     body.surfaceStyle === 'ice'
       ? 0x9ddef5
       : body.surfaceStyle === 'basalt'
         ? 0x665561
         : body.surfaceStyle === 'lunar'
-          ? 0xbab6b1
+          ? 0x7689a3
           : body.surfaceStyle === 'martian'
-            ? 0xd97848
+            ? 0xb8663d
             : body.seaLevel < 0
               ? 0xc9a66d
-              : 0x468dd1;
-  if (body.surfaceStyle === 'temperate' || !body.surfaceStyle) return color(baseHex);
+              : 0x0c3160;
   const p = normalize(positionLocal);
   const phase = uniform((deriveSeed(body.id, 'stone') % 1000) * 0.00628);
   const broad = mx_noise_float(p.mul(3.3).add(phase));
@@ -259,13 +279,14 @@ export function createPlanetProxy(
   const toSunNode = uniform(toSun);
   const resolved = uniform(0);
   const wind = uniform(new Vector2(1, 0));
+  const stellarTint = uniform(new Vector3(1, 1, 1));
   const nW = normalize(normalWorld);
   const sW = normalize(toSunNode);
   const mu = dot(nW, sW);
 
   if (!shared) {
     const cosine = mu.max(0);
-    material.colorNode = baseRgb.mul(cosine.mul(1.2).add(0.006));
+    material.colorNode = baseRgb.mul(stellarTint).mul(cosine.mul(1.2).add(0.006));
 
     const mesh = new Mesh(geometry, material);
     mesh.scale.setScalar(body.radius);
@@ -274,7 +295,7 @@ export function createPlanetProxy(
     proxyStates.set(mesh, {
       material,
       resolved,
-      wind, radius: body.radius,
+      wind, stellarTint, radius: body.radius,
       disposed: false,
     });
     return mesh;
@@ -293,37 +314,54 @@ export function createPlanetProxy(
   const hasGlobeMap = uniform(0);
 
   const p = unit;
-  const temperate = body.kind !== 'gasgiant' && (!body.surfaceStyle || body.surfaceStyle === 'temperate');
+  const giant = body.kind === 'gasgiant';
+  const temperate = !giant && (!body.surfaceStyle || body.surfaceStyle === 'temperate');
+  const hasAlienClouds = !giant && !!body.atmosphere && (
+    body.surfaceStyle === 'volcanic' || body.surfaceStyle === 'martian' || body.surfaceStyle === 'ice'
+  );
   const oceanMask = globeTexNode.a;
   const view = normalize(positionWorld.negate());
   const ndotv = clamp(dot(normalize(normalView), normalize(positionViewDirection)), 0, 1);
   const grazing = float(1).sub(ndotv);
   const sunArc = smoothstep(-0.12, 0.76, mu);
-  const diffuse = smoothstep(-0.22, 0.52, mu).mul(mu.max(0).sqrt().mul(1.10).add(0.14));
-  let surface = baseRgb;
+  const diffuse = smoothstep(-0.18, 0.42, mu).mul(mu.max(0).pow(0.72).mul(1.08).add(0.06));
+  const cloudLimbFade = smoothstep(0, 0.16, ndotv);
+  let surface = mix(baseRgb, globeTexNode.rgb, hasGlobeMap);
   if (temperate) {
     const axis = uniform(new Vector3(...(body.terrain?.spinAxis ?? [0, 1, 0])).normalize());
     const q = p.mul(wind.x).add(cross(axis, p).mul(wind.y))
       .add(axis.mul(dot(axis, p)).mul(float(1).sub(wind.x)));
     const weather = orbitalWeather(sharedHalo.weather, q.mul(uniform(body.radius)));
-    const mapped = mix(baseRgb, globeTexNode.rgb.mul(shore.x.mul(0.38).add(1.03)), hasGlobeMap);
-    const sea = mix(float(0.5), oceanMask, hasGlobeMap);
+    const mapped = mix(baseRgb, globeTexNode.rgb.mul(shore.x.mul(0.08).add(0.98)), hasGlobeMap);
+    const sea = oceanMask.mul(hasGlobeMap);
     const half = sW.add(view);
     const glint = clamp(dot(nW, half.div(length(half).max(0.00001))), 0, 1);
-    const reflection = vec3(0.29, 0.91, 1.0).mul(pow(glint, 17).mul(0.33).add(pow(glint, 128).mul(0.56)))
+    const reflection = vec3(0.96, 0.98, 1.0).mul(stellarTint)
+      .mul(pow(glint, 32).mul(0.18).add(pow(glint, 160).mul(0.48)))
       .mul(sea).mul(smoothstep(0, 0.18, mu));
-    const depth = mix(vec3(0.64, 1.10, 1.05), vec3(0.54, 1.37, 1.49), sea);
-    surface = mix(mapped.mul(depth).add(reflection), weather.tint, weather.cover.mul(resolved));
+    const depth = mix(vec3(0.95, 0.98, 0.96), vec3(0.76, 0.92, 1.04), sea);
+    surface = mix(mapped.mul(depth).add(reflection), weather.tint, weather.cover.mul(cloudLimbFade).mul(resolved));
+  } else if (hasAlienClouds) {
+    const axis = uniform(new Vector3(...(body.terrain?.spinAxis ?? [0, 1, 0])).normalize());
+    const q = p.mul(wind.x).add(cross(axis, p).mul(wind.y))
+      .add(axis.mul(dot(axis, p)).mul(float(1).sub(wind.x)));
+    const weather = orbitalWeather(sharedHalo.weather, q.mul(uniform(body.radius)));
+    const alienDensity = body.surfaceStyle === 'volcanic' ? 0.30 : body.surfaceStyle === 'martian' ? 0.28 : 0.18;
+    const alienTint = body.surfaceStyle === 'volcanic'
+      ? color(0xd8a892)
+      : body.surfaceStyle === 'martian'
+        ? color(0xe8b896)
+        : color(0xcceeff);
+    surface = mix(surface, weather.tint.mul(alienTint), weather.cover.mul(alienDensity).mul(cloudLimbFade).mul(resolved));
   }
 
-  // Twilight follows terrain and clouds. A dark hemisphere has no luminous
-  // blue outline. Only the illuminated tangent has a broad scattering tail.
+  // Twilight follows terrain and clouds. Keep the in-disc Fresnel rim crisp and tight
+  // so continents remain rich and unwashed while preserving MoonlitRidge crescent brightness.
   const term = smoothstep(-0.31, 0.14, mu).mul(float(1).sub(smoothstep(0.05, 0.47, mu)));
-  const twilight = color(palette.inner).mul(term).mul(0.026);
-  const giant = body.kind === 'gasgiant';
-  const thin = pow(grazing, giant ? 9.0 : 4.4).mul(giant ? 0.61 : 1.74);
-  const scatter = color(palette.inner).mul(pow(grazing, giant ? 5.4 : 2.4)).mul(giant ? 0.30 : 0.98)
-    .add(color(palette.core).mul(thin)).mul(sunArc);
+  const twilight = color(palette.inner).mul(term).mul(0.022);
+  const thin = pow(grazing, giant ? 9.0 : 9.5).mul(giant ? 0.61 : 1.15);
+  const scatter = color(palette.inner).mul(pow(grazing, giant ? 5.4 : 4.6)).mul(giant ? 0.30 : 0.48)
+    .add(color(palette.core).mul(thin)).mul(sunArc).mul(stellarTint);
   const night = color(palette.nightRim).mul(pow(grazing, 6)).mul(0.012)
     .add(vec3(0.00055, 0.0011, 0.0028));
   // Trace the ray from the cloud tops towards the sun in planet-radius
@@ -344,14 +382,14 @@ export function createPlanetProxy(
     const blocked = float(1).sub(exp(tau.negate().div(inc.abs().max(0.06))));
     illumination = diffuse.mul(float(1).sub(blocked.mul(mask).mul(ringShadow).mul(resolved).mul(0.78)));
   }
-  material.colorNode = surface.mul(illumination.add(0.0016)).add(night).add(twilight)
+  material.colorNode = surface.mul(stellarTint).mul(illumination.add(0.0016)).add(night).add(twilight)
     .add(scatter.mul(resolved));
 
   const mesh = new Mesh(geometry, material);
   mesh.scale.setScalar(body.radius);
   mesh.frustumCulled = false;
 
-  // Outer BackSide atmospheric halo shell (analytic ray-to-unit-sphere closest approach).
+  // Outer BackSide atmospheric halo shell (scaled from real body.atmosphere thickness & Rayleigh density).
   const shell = new MeshBasicNodeMaterial();
   const clip = cameraProjectionMatrix.mul(modelViewMatrix.mul(vec4(positionGeometry, 1)));
   // Keep halo strictly behind the opaque planet sphere even when camera.near is 0.025 m on the ground.
@@ -367,7 +405,12 @@ export function createPlanetProxy(
   const nearest = eye.sub(ray.mul(along.min(0)));
   const rLimb = length(nearest);
   const safeLimb = nearest.div(max(rLimb, float(1e-4)));
-  const h = rLimb.sub(1).max(0).mul(giant ? 3.9 : 1);
+  const atmoRatio = (body.atmosphere?.height ?? 100_000) / Math.max(1, body.radius);
+  const atmoScale = giant ? 3.9 : Math.max(2.8, Math.min(12.0, 0.065 / Math.max(0.004, atmoRatio)));
+  const rayleighGain = giant
+    ? 0.53
+    : Math.max(0.22, Math.min(1.15, (body.atmosphere?.rayleigh[2] ?? 22.4e-6) / 22.4e-6));
+  const h = rLimb.sub(1).max(0).mul(atmoScale);
   // Analytically zero out the interior of the unit sphere disc so the transparent BackSide halo
   // can NEVER draw a white cone or singularity over the planet regardless of depth precision.
   const outside = smoothstep(0.992, 1.004, rLimb);
@@ -388,8 +431,9 @@ export function createPlanetProxy(
   );
 
   shell.colorNode = haloTint
+    .mul(stellarTint)
     .mul(innerBand.add(midBand).add(outerBand))
-    .mul(edgeFade).mul(giant ? 0.53 : 1)
+    .mul(edgeFade).mul(rayleighGain)
     .mul(outward)
     .mul(outside)
     .mul(sunPhase.mul(sunPhase).mul(0.72).add(sunPhase.mul(0.28)).add(0.0012))
@@ -412,7 +456,7 @@ export function createPlanetProxy(
     sharedHalo,
     ringShadow,
     resolved,
-    wind, radius: body.radius,
+    wind, stellarTint, radius: body.radius,
     hasGlobeMap,
     globeTexNode,
     fallbackTex,
@@ -441,10 +485,16 @@ export function setRingShadow(mesh: Mesh, active: boolean): void {
   if (shadow) shadow.value = active ? 1 : 0;
 }
 
-/** Update per-frame apparent-size fade and cloud drift on a planet proxy. */
-export function updatePlanetProxy(mesh: Mesh, pixels: number, time: number): void {
+/** Update per-frame apparent-size fade, starlight tint, and cloud drift on a planet proxy. */
+export function updatePlanetProxy(
+  mesh: Mesh,
+  pixels: number,
+  time: number,
+  stellarTint?: readonly [number, number, number],
+): void {
   const state = proxyStates.get(mesh);
   if (!state || state.disposed) return;
+  if (stellarTint) state.stellarTint.value.set(stellarTint[0], stellarTint[1], stellarTint[2]);
   const angle = -22 * time / Math.max(100000, state.radius);
   state.wind.value.set(Math.cos(angle), Math.sin(angle));
   const t = Math.max(0, Math.min(1, (pixels - 8) / 20));

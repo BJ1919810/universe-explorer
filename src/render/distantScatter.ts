@@ -15,7 +15,7 @@ import { type Vec3, distance, dot, sub } from '../core/vec3.ts';
 import { sphereInFrustum } from '../core/frustum.ts';
 import { faceParamToDir, parseTileKey, FACE_BASES, unwarp } from '../planet/cubesphere.ts';
 import { equatorialRadius, surfaceCoordinates, surfacePoint } from '../planet/shape.ts';
-import { woodland } from './woodland.ts';
+import { woodlandForestDetail } from './woodland.ts';
 import type { TileMeshData } from '../planet/terrain.ts';
 import type { ScatterGround } from './scatter.ts';
 import {
@@ -29,6 +29,11 @@ export interface ScatterTiles {
 
 interface Plant {
   position: Vec3;
+  dir: Vec3;
+  face: number;
+  ix: number;
+  iy: number;
+  split: number;
   basis: Float32Array;
   width: number;
   id: number;
@@ -50,9 +55,9 @@ const MAX_PATCHES = 240;
 const CELLS_PER_FRAME = 10000;
 const TREE_MAX = 10000, ROCK_MAX = 5000, GROVE_MAX = 10000, SHRUB_MAX = 4500;
 
-/** 轻量动漫唯美圆润蓬松树冠簇（每团仅 10 三角形，告别尖顶纸锥且大幅降低远山 GPU 负载）。 */
+/** 轻量动漫唯美圆润蓬松树冠簇（球形+向上柔化法线，消除硬边锥感，与近景 GLB/中景树冠无缝接力）。 */
 function crowns(group: boolean) {
-  const positions: number[] = [], colors: number[] = [];
+  const positions: number[] = [], normals: number[] = [], colors: number[] = [];
   function puff(
     cx: number,
     cy: number,
@@ -63,87 +68,100 @@ function crowns(group: boolean) {
     botCol: readonly [number, number, number],
     topCol: readonly [number, number, number],
   ) {
-    // 5 瓣两段圆润云顶（底裙 + 柔穹顶 = 10 三角形/团，轮廓柔和饱满无锥尖）
     const sides = 5;
     const midY = cy;
     const botY = cy - ry * 0.68;
     const topY = cy + ry * 0.90;
     const midCol: readonly [number, number, number] = [
-      botCol[0] * 0.38 + topCol[0] * 0.62,
-      botCol[1] * 0.38 + topCol[1] * 0.62,
-      botCol[2] * 0.38 + topCol[2] * 0.62,
+      botCol[0] * 0.35 + topCol[0] * 0.65,
+      botCol[1] * 0.35 + topCol[1] * 0.65,
+      botCol[2] * 0.35 + topCol[2] * 0.65,
     ];
+    const pushNorm = (vx: number, vy: number, vz: number) => {
+      const rxv = vx;
+      const ryv = vy - 0.50;
+      const rzv = vz;
+      const rl = Math.hypot(rxv, ryv, rzv) || 1;
+      let nx = (rxv / rl) * 0.68;
+      let ny = (ryv / rl) * 0.68 + 0.32;
+      let nz = (rzv / rl) * 0.68;
+      const nl = Math.hypot(nx, ny, nz) || 1;
+      normals.push(nx / nl, ny / nl, nz / nl);
+    };
     for (let i = 0; i < sides; i++) {
       const a = (i * 2 * Math.PI) / sides;
       const b = ((i + 1) * 2 * Math.PI) / sides;
       const ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b);
-      positions.push(
-        cx + rx * 0.62 * ca, botY, cz + rz * 0.62 * sa,
-        cx + rx * ca, midY, cz + rz * sa,
-        cx + rx * cb, midY, cz + rz * sb,
-      );
+      const ax = cx + rx * 0.66 * ca, az = cz + rz * 0.66 * sa;
+      const mx = cx + rx * ca, mz = cz + rz * sa;
+      const bx = cx + rx * cb, bz = cz + rz * sb;
+      positions.push(ax, botY, az, mx, midY, mz, bx, midY, bz);
+      pushNorm(ax, botY, az); pushNorm(mx, midY, mz); pushNorm(bx, midY, bz);
       colors.push(...botCol, ...midCol, ...midCol);
-      positions.push(
-        cx + rx * ca, midY, cz + rz * sa,
-        cx, topY, cz,
-        cx + rx * cb, midY, cz + rz * sb,
-      );
-      colors.push(...midCol, topCol[0] * 1.04, topCol[1] * 1.03, topCol[2] * 0.98, ...midCol);
+      positions.push(mx, midY, mz, cx, topY, cz, bx, midY, bz);
+      pushNorm(mx, midY, mz); pushNorm(cx, topY, cz); pushNorm(bx, midY, bz);
+      colors.push(...midCol, topCol[0] * 1.04, topCol[1] * 1.04, topCol[2] * 0.96, ...midCol);
     }
   }
   function trunk(x: number, z: number, top: number, r: number) {
     for (let i = 0; i < 4; i++) {
       const a = (i * Math.PI) / 2, b = ((i + 1) * Math.PI) / 2;
+      const ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b);
       positions.push(
-        x + r * Math.cos(a), -0.06, z + r * Math.sin(a),
+        x + r * ca, -0.06, z + r * sa,
         x, top, z,
-        x + r * Math.cos(b), -0.06, z + r * Math.sin(b),
+        x + r * cb, -0.06, z + r * sb,
       );
+      normals.push(ca, 0.15, sa, 0, 1, 0, cb, 0.15, sb);
       colors.push(0.36, 0.26, 0.19, 0.48, 0.36, 0.25, 0.36, 0.26, 0.19);
     }
   }
   if (group) {
-    // 远山林团：3 团高低错落轻量蓬松云冠（30 三角形/林团，较 72 三角形降耗 2.4×）
-    puff(-0.62, 0.48, 0.24, 0.50, 0.44, 0.50, [0.46, 0.66, 0.48], [1.08, 1.18, 0.78]);
-    puff(0.08, 0.44, -0.54, 0.52, 0.42, 0.52, [0.42, 0.62, 0.46], [1.02, 1.12, 0.74]);
-    puff(0.56, 0.56, 0.28, 0.48, 0.46, 0.48, [0.50, 0.70, 0.50], [1.14, 1.22, 0.82]);
+    // 远山林团：4 团错落不对称动漫云冠
+    puff(-0.62, 0.46, 0.24, 0.50, 0.42, 0.50, [0.34, 0.54, 0.44], [1.08, 1.20, 0.74]);
+    puff(0.08, 0.44, -0.54, 0.52, 0.42, 0.52, [0.32, 0.52, 0.42], [1.04, 1.16, 0.72]);
+    puff(0.56, 0.56, 0.28, 0.48, 0.46, 0.48, [0.36, 0.58, 0.46], [1.14, 1.24, 0.78]);
+    puff(-0.08, 0.64, 0.10, 0.44, 0.40, 0.44, [0.38, 0.60, 0.46], [1.16, 1.26, 0.80]);
   } else {
-    // 中远距单树：2 团错落蓬松云冠 + 树干（24 三角形/株，较 76 三角形降耗 3.1×）
+    // 中远距单树：3 层错落动漫蓬松树冠 + 树干
     trunk(0, 0, 0.46, 0.042);
-    puff(0, 0.72, 0, 0.33, 0.28, 0.33, [0.54, 0.74, 0.52], [1.16, 1.24, 0.82]);
-    puff(-0.14, 0.50, 0.10, 0.28, 0.22, 0.28, [0.46, 0.66, 0.48], [1.04, 1.14, 0.76]);
+    puff(0, 0.78, 0, 0.30, 0.25, 0.30, [0.36, 0.58, 0.44], [1.16, 1.26, 0.78]);
+    puff(-0.18, 0.52, 0.12, 0.27, 0.21, 0.27, [0.32, 0.52, 0.42], [1.06, 1.18, 0.74]);
+    puff(0.16, 0.48, -0.10, 0.26, 0.20, 0.26, [0.34, 0.54, 0.42], [1.08, 1.18, 0.74]);
   }
   const g = new BufferGeometry();
   g.setAttribute('position', new Float32BufferAttribute(positions, 3));
+  g.setAttribute('normal', new Float32BufferAttribute(normals, 3));
   g.setAttribute('color', new Float32BufferAttribute(colors, 3));
-  g.computeVertexNormals();
   return g;
 }
 
-/** 中距风格化草灌低模团（16 三角形）：填补 35–560 m 草坡与林缘视觉空档。 */
+/** 中距风格化草灌低模团（16 三角形，柔和向上法线融入日光草坡）。 */
 function shrubMound(): BufferGeometry {
-  const positions: number[] = [], colors: number[] = [];
+  const positions: number[] = [], normals: number[] = [], colors: number[] = [];
   const lobes: readonly [number, number, number, number][] = [
-    [0, 0, 0.95, 0.68],
-    [0.42, 0.24, 0.68, 0.5],
-    [-0.38, 0.26, 0.64, 0.48],
-    [0.05, -0.4, 0.7, 0.52],
+    [0, 0, 0.95, 0.66],
+    [0.42, 0.24, 0.68, 0.48],
+    [-0.38, 0.26, 0.64, 0.46],
+    [0.05, -0.4, 0.7, 0.50],
   ];
   for (const [cx, cz, r, h] of lobes) {
     for (let i = 0; i < 4; i++) {
       const a = (i * Math.PI) / 2 + 0.35, b = ((i + 1) * Math.PI) / 2 + 0.35;
+      const ca = Math.cos(a), sa = Math.sin(a), cb = Math.cos(b), sb = Math.sin(b);
       positions.push(
-        cx + r * Math.cos(a), -0.08, cz + r * Math.sin(a),
+        cx + r * ca, -0.08, cz + r * sa,
         cx, h, cz,
-        cx + r * Math.cos(b), -0.08, cz + r * Math.sin(b),
+        cx + r * cb, -0.08, cz + r * sb,
       );
-      colors.push(0.45, 0.56, 0.34, 1.28, 1.24, 0.84, 0.45, 0.56, 0.34);
+      normals.push(ca * 0.45, 0.89, sa * 0.45, 0, 1, 0, cb * 0.45, 0.89, sb * 0.45);
+      colors.push(0.42, 0.56, 0.36, 1.32, 1.28, 0.80, 0.42, 0.56, 0.36);
     }
   }
   const g = new BufferGeometry();
   g.setAttribute('position', new Float32BufferAttribute(positions, 3));
+  g.setAttribute('normal', new Float32BufferAttribute(normals, 3));
   g.setAttribute('color', new Float32BufferAttribute(colors, 3));
-  g.computeVertexNormals();
   return g;
 }
 
@@ -187,18 +205,66 @@ function makeBasis() {
 function build(p: Patch, edge: number, ground: ScatterGround, basis: ReturnType<typeof makeBasis>): Plant[] {
   const plants: Plant[] = [];
   const grouped = p.stride > 1;
+  const rPlanet = equatorialRadius(ground.shape);
   for (let iy = p.y; iy < p.endY; iy++) for (let ix = p.x; ix < p.endX; ix++) {
-    const cell = grouped ? undefined : scatterCell(ix, iy, p.face, !!ground.barren);
-    if (!grouped && !cell) continue;
     const salt = p.face * 16;
     const variation = hash2(ix, iy, salt + 13);
 
+    if (grouped) {
+      // Derive each distant grove from the ACTUAL underlying scatterCell trees in this stride×stride block
+      // so a grove is genuinely the compressed image of the trees waiting beneath it.
+      const bx = (ix + 0.5) * p.stride;
+      const by = (iy + 0.5) * p.stride;
+      const bu = (bx - p.left) / p.width, bv = (by - p.bottom) / p.width;
+      if (bu < 0 || bv < 0 || bu >= 1 || bv >= 1) continue;
+      const bs = sample(p.mesh, bu, bv);
+      const above = bs.elevation - ground.seaLevel;
+      if (above < 2 || !supportsTrees(above, bs.temperature, bs.moisture)) continue;
+      let count = 0, sumX = 0, sumY = 0;
+      const x0 = ix * p.stride, y0 = iy * p.stride;
+      for (let dy = 0; dy < p.stride; dy++) for (let dx = 0; dx < p.stride; dx++) {
+        const subCell = scatterCell(x0 + dx, y0 + dy, p.face, false);
+        if (!subCell?.tree) continue;
+        const sd = faceParamToDir(p.face, (subCell.x * 2) / edge - 1, (subCell.y * 2) / edge - 1);
+        if (subCell.habitat >= 0.15 + 0.85 * woodlandForestDetail(sd, rPlanet).canopy) continue;
+        sumX += subCell.x;
+        sumY += subCell.y;
+        count++;
+      }
+      if (count < 3 && !(count >= 2 && hash2(ix, iy, salt + 12) < 0.45)) continue;
+      const gx = sumX / count, gy = sumY / count;
+      const gu = Math.max(0, Math.min(0.9999, (gx - p.left) / p.width));
+      const gv = Math.max(0, Math.min(0.9999, (gy - p.bottom) / p.width));
+      const gs = sample(p.mesh, gu, gv);
+      const gUp = faceParamToDir(p.face, (gx * 2) / edge - 1, (gy * 2) / edge - 1);
+      const gScale = 0.72 + Math.min(1, count / 6) * 0.46;
+      const gHeight = (9 + variation * 4) * gScale;
+      const gWidth = gHeight * (0.95 + Math.min(0.55, count * 0.08));
+      plants.push({
+        position: gs.position,
+        dir: gUp,
+        face: p.face,
+        ix,
+        iy,
+        split: NEAR_LIMIT,
+        variation,
+        kind: 'grove',
+        id: -1,
+        width: gWidth,
+        basis: basis(gUp, variation * 6.28, gWidth, gHeight, gWidth),
+      });
+      continue;
+    }
+
+    const cell = scatterCell(ix, iy, p.face, !!ground.barren);
+    if (!cell) continue;
+
     // 对草地格点抽样约 28% 生成中距低模草灌团（仅温带非荒漠，避免过密且零影响荒漠测试）
-    const isShrub = !grouped && !!cell?.grass;
+    const isShrub = !!cell.grass;
     if (isShrub && variation > 0.28) continue;
 
-    const x = cell?.x ?? (ix + hash2(ix, iy, salt + 10)) * p.stride;
-    const y = cell?.y ?? (iy + hash2(ix, iy, salt + 11)) * p.stride;
+    const x = cell.x;
+    const y = cell.y;
     const u = (x - p.left) / p.width, v = (y - p.bottom) / p.width;
     if (u < 0 || v < 0 || u >= 1 || v >= 1) continue;
     const s = sample(p.mesh, u, v);
@@ -207,7 +273,7 @@ function build(p: Patch, edge: number, ground: ScatterGround, basis: ReturnType<
 
     if (isShrub) {
       if (s.moisture <= 0.35 || s.temperature <= 0.22 || above >= 3400) continue;
-    } else if (!cell?.rock && !supportsTrees(above, s.temperature, s.moisture)) {
+    } else if (!cell.rock && !supportsTrees(above, s.temperature, s.moisture)) {
       continue;
     }
 
@@ -223,6 +289,11 @@ function build(p: Patch, edge: number, ground: ScatterGround, basis: ReturnType<
       const h = 0.55 + cell.scale * 0.55;
       plants.push({
         position: s.position,
+        dir: up,
+        face: p.face,
+        ix,
+        iy,
+        split: cell.split,
         variation,
         kind: 'shrub',
         id: -1,
@@ -232,26 +303,29 @@ function build(p: Patch, edge: number, ground: ScatterGround, basis: ReturnType<
       continue;
     }
 
-    const rock = cell?.rock;
-    if (!grouped && !rock && ground.treeSuppressWeight !== undefined) {
-      if (scatterSuppressed(p.face, ix, iy, ground.treeSuppressWeight(up))) continue;
-    }
-    if (!rock && (cell?.habitat ?? hash2(ix, iy, salt + 12)) >= 0.15 + 0.85 * woodland(up, equatorialRadius(ground.shape))) {
+    const rock = cell.rock;
+    if (!rock && cell.habitat >= 0.15 + 0.85 * woodlandForestDetail(up, rPlanet).canopy) {
       continue;
     }
-    const size = cell?.rockSize ?? 0;
+    const size = cell.rockSize;
     const height = rock
       ? (ground.barren ? size * (0.32 + cell.density * 0.52) : size * (0.42 + cell.density * 0.36))
-      : (cell?.height ?? 8 + variation * 5) * (0.82 + variation * 0.36);
-    const width = rock ? size * cell.scale : height;
+      : cell.height * (0.9 + variation * 0.2);
+    // Align crown proportions with scatter.ts near trees (0.62 vs 0.56).
+    const width = rock ? size * cell.scale : height * 0.62;
     const depth = rock ? size * 0.84 : width;
     plants.push({
       position: s.position,
+      dir: up,
+      face: p.face,
+      ix,
+      iy,
+      split: cell.split,
       variation,
-      kind: grouped ? 'grove' : rock ? 'rock' : 'tree',
-      id: grouped ? -1 : scatterId(edge, p.face, ix, iy),
+      kind: rock ? 'rock' : 'tree',
+      id: scatterId(edge, p.face, ix, iy),
       width,
-      basis: basis(up, cell?.rot ?? variation * 6.28, width, height, depth),
+      basis: basis(up, cell.rot, width, height, depth),
     });
   }
   return plants;
@@ -299,8 +373,8 @@ function patches(tiles: ScatterTiles, ground: ScatterGround, camera: Vec3, edge:
 }
 
 export function createDistantScatter() {
-  const tree = batch(crowns(false), TREE_MAX, 0x4b6d46);
-  const grove = batch(crowns(true), GROVE_MAX, 0x4d6f49);
+  const tree = batch(crowns(false), TREE_MAX, 0x557b46);
+  const grove = batch(crowns(true), GROVE_MAX, 0x537846);
   const rock = batch(makeStone(false), ROCK_MAX, 0x8a8175);
   const shrub = batch(shrubMound(), SHRUB_MAX, 0x769448);
   const meshes = [tree, grove, rock, shrub];
@@ -389,13 +463,22 @@ export function createDistantScatter() {
         const x = plant.position[0] - anchor[0], y = plant.position[1] - anchor[1], z = plant.position[2] - anchor[2];
         const d = Math.sqrt(x * x + y * y + z * z);
         const { kind, variation } = plant;
-        if (kind !== 'shrub' && d < NEAR_LIMIT + 16 && detailed?.has(plant.id)) continue;
+        // Evaluate treeSuppressWeight LIVE here (never baked into patch cache) so moving away leaves zero bald scars.
+        if (kind === 'tree' && ground.treeSuppressWeight !== undefined) {
+          if (scatterSuppressed(plant.face, plant.ix, plant.iy, ground.treeSuppressWeight(plant.dir))) continue;
+        }
+        let splitScale = 1;
+        if (kind !== 'shrub' && kind !== 'grove' && detailed?.has(plant.id)) {
+          // Smooth ±18 m overlap around cell.split instead of 1-frame pop.
+          if (d <= plant.split - 18) continue;
+          splitScale = Math.min(1, Math.max(0, (d - (plant.split - 18)) / 36));
+        }
         let scale = 1;
         if (kind === 'grove') {
           const start = near * (0.58 + variation * 0.38);
           scale = Math.min(1, (d - start) / (near * 0.12), (range * (0.67 + variation * 0.33) - d) / (range * 0.38));
         } else if (kind === 'tree') {
-          scale = Math.min(1, (near * (0.62 + variation * 0.38) - d) / 130);
+          scale = Math.min(splitScale, (near * (0.62 + variation * 0.38) - d) / 130);
         } else if (kind === 'shrub') {
           // 中距低模草灌团：35–75 m 平滑渐入接力近景草丛，340–560 m 柔和淡出融入远山草色
           const fadeIn = (d - 35) / 40;
@@ -404,7 +487,7 @@ export function createDistantScatter() {
         } else {
           // 拉长中远景岩石视距，山坡巨岩可清晰延续至千米外
           const end = Math.min(near, 340 + plant.width * (ground.focalPixels ?? 900) * 0.72);
-          scale = Math.min(1, (end - d) / 95);
+          scale = Math.min(splitScale, (end - d) / 95);
         }
         if (scale <= 0) continue;
         const m = kind === 'tree' ? tree : kind === 'rock' ? rock : kind === 'shrub' ? shrub : grove;

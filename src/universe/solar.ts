@@ -114,7 +114,9 @@ function entry(key:Body, name:string, radius:number, mass:number, periodDays:num
     id,name,radius,mass,siderealRotationPeriod:periodDays*DAY,axialTiltRad:tilt*RAD,
     surfaceGravity:gravity,landable,seaLevel,orbit:null,terrain,
     kind:landable ? 'planet' : key===Body.Sun?'star':'gasgiant',
-    surfaceStyle:key===Body.Moon?'lunar':key===Body.Mars?'martian':'temperate',
+    ...(key===Body.Sun ? { stellar: { kelvin: 5772, tint: 0xfff8ef } } : {}),
+    ...(parent !== Body.Sun ? { parentId: 'sol:' + parent.toLowerCase() } : {}),
+    ...(landable ? { surfaceStyle: key===Body.Moon?'lunar':key===Body.Mars?'martian':'temperate' } : {}),
     atmosphere:key===Body.Earth ? M1_PLANET.atmosphere : key===Body.Mars ? {
       height:80000,scaleHeight:11000,rayleigh:[1.6e-6,1.1e-6,0.8e-6],sunIntensity:3.4,
     } : null,

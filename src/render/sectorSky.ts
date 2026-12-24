@@ -68,20 +68,22 @@ function createDisk(region: StellarNeighborhood, plane: PlaneGeometry, reversedD
   const clip = cameraProjectionMatrix.mul(modelViewMatrix.mul(vec4(delta.div(max(0.01, dist)), 1)));
   const material = new MeshBasicNodeMaterial();
   const distant = smoothstep(45000, 165000, dist);
-  const size = viewportSize.y.mul(0.0185).add(2.4).mul(float(1).sub(distant.mul(0.62)));
+  // Crisp star-scale quads instead of oversized blurry association discs (matches clusterSky.ts).
+  const size = viewportSize.y.mul(0.0068).add(2.0).mul(float(1).sub(distant.mul(0.50)));
   material.vertexNode = clip.add(vec4(positionGeometry.xy.mul(size).mul(2).div(viewportSize).mul(clip.w), 0, 0));
   setSkyDepth(material, reversedDepth);
-  const r = length(uv().sub(0.5)).mul(2);
-  // 保持深空纯粹墨黑底色：收紧雾晕半径并突出锐利星团核，杜绝发灰/油膜感
-  const glow = exp(r.mul(r).mul(-5.8)).mul(0.00105).add(exp(r.mul(r).mul(-480)).mul(0.138));
-  // At group scale each representative stands for an unresolved association.
-  // Extend only the diffuse footprint so distant disks retain their structure.
-  const haze = exp(r.mul(r).mul(-5.0)).mul(0.015).mul(distant);
-  const flux = float(1.55).div(float(1).add(dist.div(24000).pow(2)));
-  material.colorNode = attribute('sectorTint', 'vec3')
-    .mul(glow.mul(flux).add(haze.div(float(1).add(dist.div(360000).pow(2)))))
+  const r2 = length(uv().sub(0.5)).mul(2).pow(2);
+  // Sharp stellar pinpoint core + tight halo; minimal distant haze so spiral galaxies stay structured, never sticker-blurry.
+  const core = exp(r2.mul(-200)).mul(0.38);
+  const tightHalo = exp(r2.mul(-16)).mul(0.011);
+  const haze = exp(r2.mul(-8.5)).mul(0.0045).mul(distant);
+  const flux = float(1.75).div(float(1).add(dist.div(28000).pow(2)));
+  const raw = attribute('sectorTint', 'vec3')
+    .mul(core.add(tightHalo).mul(flux).add(haze.div(float(1).add(dist.div(420000).pow(2)))))
     .mul(contrast)
     .mul(smoothstep(SKY_RANGE, 115, dist));
+  // Inline HDR shoulder prevents white cotton-ball clipping at dense galactic cores.
+  material.colorNode = raw.div(raw.mul(0.45).add(1));
   material.transparent = true;
   material.blending = AdditiveBlending;
   material.depthWrite = false;

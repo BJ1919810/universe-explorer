@@ -35,9 +35,16 @@ export interface StellarNeighborhood {
   readonly targets:readonly BodyDefinition[];
   readonly local:readonly BodyDefinition[];
   resolve(id:string):BodyDefinition|undefined;
+  defaultTargetFor(starId:string):string;
+  bodiesForStar(starId:string):readonly BodyDefinition[];
+  systemForStar(starId:string):SystemModel|null;
+  starDisplayName(star:StarAddress):string;
+  starKelvin(star:StarAddress):number;
+  setSurfaceOverride(bodyId:string,descriptor:import('../planet/source.ts').TerrainDescriptor):void;
   anchor(id:string):void;
   select(id:string):boolean;
   starFor(id:string):string;
+  tryStarFor(id:string):string|null;
   origin():Vec3;
   nearestTargets():string[];
   focus(position:Vec3,direction:Vec3,zoom?:number,detailVisible?:(id:string)=>boolean):{entry:SkyStar;distance:number}|null;
@@ -139,7 +146,7 @@ export interface SectorWorldOverrides {
   readonly homeWorld?: World;
   readonly solarWorld?: World;
 }
-type Entry={place:StarAddress;model:SystemModel;surfaces?:ReadonlyMap<string,import('../planet/source.ts').TerrainDescriptor>};
+type Entry={place:StarAddress;model:SystemModel;surfaces?:Map<string,import('../planet/source.ts').TerrainDescriptor>};
 const makeProceduralEntry=(place:StarAddress):Entry=>({place,model:generate(place)});
 
 /** Every cell has one star, at most sqrt(3)*0.85 cells from any point inside
@@ -181,9 +188,16 @@ export function fromAtlas(cells:Int32Array,seed:number):StarAddress[] {
 
 export function sectorWorld(seed=42, cell:Vec3=[0,0,0],atlas:Int32Array=new Int32Array(),startId?:string,overrides?:SectorWorldOverrides):World & {neighborhood:StellarNeighborhood} {
   const homePlace=starAt([0,0,0],seed);
-  const solarPlace=starAt([1,0,0],seed);
-  const homeOverride:Entry|undefined=overrides?.homeWorld?{place:homePlace,model:overrides.homeWorld.system,surfaces:overrides.homeWorld.surfaces}:undefined;
-  const solarOverride:Entry|undefined=overrides?.solarWorld?{place:solarPlace,model:overrides.solarWorld.system,surfaces:overrides.solarWorld.surfaces}:undefined;
+  const rawSolarPlace=starAt([1,0,0],seed);
+  const solarStar=overrides?.solarWorld?.system.star;
+  const solarPlace:StarAddress=solarStar ? {
+    ...rawSolarPlace,
+    mass:solarStar.mass,
+    kelvin:solarStar.stellar?.kelvin ?? 5772,
+    tint:solarStar.stellar?.tint ?? 0xfff8ef,
+  } : rawSolarPlace;
+  const homeOverride:Entry|undefined=overrides?.homeWorld?{place:homePlace,model:overrides.homeWorld.system,surfaces:new Map(overrides.homeWorld.surfaces)}:undefined;
+  const solarOverride:Entry|undefined=overrides?.solarWorld?{place:solarPlace,model:overrides.solarWorld.system,surfaces:new Map(overrides.solarWorld.surfaces)}:undefined;
   const makeEntry=(place:StarAddress):Entry=>
     homeOverride&&place.id===homePlace.id?homeOverride
     :solarOverride&&place.id===solarPlace.id?solarOverride
@@ -302,6 +316,43 @@ export function sectorWorld(seed=42, cell:Vec3=[0,0,0],atlas:Int32Array=new Int3
     try {return owner(id).model.bodies.find(b=>b.id===id);}
     catch(e){if(e instanceof RangeError) return undefined;throw e;}
   };
+  const defaultTargetFor=(starId:string)=>{
+    if(homeOverride && starId===homePlace.id) return homeOverride.model.planet.id;
+    if(solarOverride && starId===solarPlace.id) return solarOverride.model.planet.id;
+    return starId+':b';
+  };
+  const tryStarFor=(id:string)=>{
+    try {return owner(id).place.id;}
+    catch(e){if(e instanceof RangeError) return null;throw e;}
+  };
+  const systemForStar=(starId:string):SystemModel|null=>{
+    if(homeOverride && starId===homePlace.id) return homeOverride.model;
+    if(solarOverride && starId===solarPlace.id) return solarOverride.model;
+    for(const e of [active,pinned,pending]) if(e?.place.id===starId) return e.model;
+    try {return generate(resolveStar(starId,seed));}
+    catch(e){if(e instanceof RangeError) return null;throw e;}
+  };
+  const bodiesForStar=(starId:string):readonly BodyDefinition[]=>{
+    return systemForStar(starId)?.bodies ?? [];
+  };
+  const starDisplayName=(star:StarAddress)=>{
+    if(solarOverride && star.id===solarPlace.id) return '太阳系';
+    if(homeOverride && star.id===homePlace.id) return '宜居母星系';
+    return starName(star);
+  };
+  const starKelvin=(star:StarAddress)=>{
+    if(solarOverride && star.id===solarPlace.id) return solarPlace.kelvin;
+    return star.kelvin;
+  };
+  const setSurfaceOverride=(bodyId:string,descriptor:import('../planet/source.ts').TerrainDescriptor)=>{
+    if(solarOverride?.surfaces && solarOverride.model.bodies.some(b=>b.id===bodyId)){
+      solarOverride.surfaces.set(bodyId,descriptor);
+      if(active===solarOverride) surfaces.set(bodyId,descriptor);
+    } else if(homeOverride?.surfaces && homeOverride.model.bodies.some(b=>b.id===bodyId)){
+      homeOverride.surfaces.set(bodyId,descriptor);
+      if(active===homeOverride) surfaces.set(bodyId,descriptor);
+    }
+  };
   const survey=fromAtlas(atlas,seed);
   const points=new Float64Array(survey.length*3);
   survey.forEach((star,i)=>points.set(galacticPosition(star),3*i));
@@ -317,7 +368,14 @@ export function sectorWorld(seed=42, cell:Vec3=[0,0,0],atlas:Int32Array=new Int3
     clusterObserver:p=>moveCluster(stellarPoint(active.place),scale(p,1/LY)),
     get sky(){return sky;},get current(){return active.place;},get local(){return active.model.bodies;},
     get destination(){return destination;},get targets(){return pinned.model.bodies;},homePlanet:homeOverride?homeOverride.model.planet.id:start.id+':b',resolve,
+    defaultTargetFor,
+    bodiesForStar,
+    systemForStar,
+    starDisplayName,
+    starKelvin,
+    setSurfaceOverride,
     starFor:id=>owner(id).place.id,
+    tryStarFor,
     origin:()=>betweenStars(start,active.place),
     anchor(id){
       const next=owner(id);
@@ -341,7 +399,7 @@ export function sectorWorld(seed=42, cell:Vec3=[0,0,0],atlas:Int32Array=new Int3
     },
     nearestTargets(){
       return sky.filter(s=>s.star.id!==active.place.id && length(s.position)<12)
-        .sort((a,b)=>length(a.position)-length(b.position)).slice(0,8).map(s=>s.star.id+':b');
+        .sort((a,b)=>length(a.position)-length(b.position)).slice(0,8).map(s=>defaultTargetFor(s.star.id));
     },
     focus(position,direction,zoom=1,detailVisible){
       if(skyWeight<0.15)return null;
@@ -414,6 +472,7 @@ export function sectorWorld(seed=42, cell:Vec3=[0,0,0],atlas:Int32Array=new Int3
     return {universe:root,system,inertial,fixed};
   }
   const system:SystemModel={
+    get ephemeris(){return active.model.ephemeris;},
     get star(){return active.model.star;},get planet(){return active.model.planet;},
     get spinAxis(){return active.model.spinAxis;},get planetPositionInSystem(){return active.model.planetPositionInSystem;},
     get bodies(){return bodies;},framesAtBody,framesAt:t=>framesAtBody(active.model.planet.id,t),

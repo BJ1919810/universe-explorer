@@ -76,6 +76,8 @@ export interface PlanetaryRingUpdateOptions {
   readonly apparentScale?: number;
   /** 外部全局可见度系数（如水下隐藏或总开关关闭时传 0）。 */
   readonly visibilityScale?: number;
+  /** 可选恒星色温染色（RGB，默认白色 [1, 1, 1]）。 */
+  readonly stellarTint?: readonly [number, number, number];
 }
 
 export interface RingProximity {
@@ -409,6 +411,7 @@ export class PlanetaryRingSystem {
   private readonly innerColorU = uniform(new Color(0x9c8b78)).setGroup(renderGroup);
   private readonly outerColorU = uniform(new Color(0xe8dcc8)).setGroup(renderGroup);
   private readonly discOpacityU = uniform(1).setGroup(renderGroup);
+  private readonly stellarTintU = uniform(new Vector3(1, 1, 1)).setGroup(renderGroup);
 
   // 3D 碎冰颗粒带 uniforms
   private readonly modUVU = uniform(new Vector3(0, 0, 0)).setGroup(renderGroup); // x=modU, y=modV, z=camH
@@ -501,7 +504,7 @@ export class PlanetaryRingSystem {
     // Beer-Lambert attenuation through a sheet. Preserve empty lanes
     // while letting the dense B ring obscure the bright sky at a slant.
     const opacity = float(1).sub(bands.a.mul(-2.5).div(abs(camSide).max(0.095)).exp());
-    this.discMat.colorNode = bandTint.mul(litGain);
+    this.discMat.colorNode = bandTint.mul(litGain).mul(this.stellarTintU);
     this.discMat.opacityNode = opacity.mul(this.discOpacityU).mul(nearClipFade);
 
     this.discMesh = new Mesh(this.discGeo, this.discMat);
@@ -609,7 +612,7 @@ export class PlanetaryRingSystem {
     const albedo = mix(mineral, ice, frost).mul(float(1).add(grain.mul(0.38)).sub(crack.mul(0.19)));
     const bounce = vec3(0.048, 0.094, 0.205).mul(frost.mul(0.64).add(0.36));
     const shine = vec3(0.55, 0.84, 1).mul(rim.mul(0.26).add(crack.mul(frost).mul(0.13))).add(glint);
-    this.debrisMat.colorNode = albedo.mul(lit).add(shine).mul(this.shadowAtCamU)
+    this.debrisMat.colorNode = albedo.mul(lit).add(shine).mul(this.stellarTintU).mul(this.shadowAtCamU)
       .add(bounce).add(vec3(0.018, 0.023, 0.036));
 
     this.debrisMesh = new InstancedMesh(this.debrisGeo, this.debrisMat, DEBRIS_COUNT);
@@ -694,6 +697,9 @@ export class PlanetaryRingSystem {
     this.innerColorU.value.setHex(ringSpec.innerColor);
     this.outerColorU.value.setHex(ringSpec.outerColor);
     this.discOpacityU.value = visScale;
+    const tint = options?.stellarTint;
+    if (tint) this.stellarTintU.value.set(tint[0], tint[1], tint[2]);
+    else this.stellarTintU.value.set(1, 1, 1);
 
     // 2. 近景可穿越 3D 碎冰/陨石带：仅在环平面附近且位于内外环半径区间时平滑激活
     const prox = evaluateRingProximity(relCam, basis.n, ringSpec);

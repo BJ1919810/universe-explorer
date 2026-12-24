@@ -7,6 +7,7 @@
  *   - 只读快照输出供 HUD、图鉴弹窗与 __UE__.codexStatus() 使用。
  */
 
+import type { FlightMode } from '../controls/flight.ts';
 import {
   CODEX_BY_ID,
   CODEX_ENTRIES,
@@ -19,11 +20,39 @@ export interface CodexObservation {
   readonly distance: number;
 }
 
+export interface CodexObservationContext {
+  readonly bodyId?: string;
+  readonly starId?: string;
+  readonly seed?: number;
+  readonly position?: readonly [number, number, number];
+  readonly forward?: readonly [number, number, number];
+  readonly up?: readonly [number, number, number];
+  readonly simTime?: number;
+  readonly flightMode?: FlightMode;
+  readonly zoom?: number;
+  readonly fovDeg?: number;
+  readonly photoKind?: 'ambient' | 'closeup';
+  readonly bookmarkId?: string;
+}
+
 export interface CodexDiscoveryRecord {
   readonly id: string;
   readonly firstBody: string;
   readonly firstSeenAt: number;
   count: number;
+  thumbnailDataUrl?: string;
+  photoKind?: 'ambient' | 'closeup';
+  firstBodyId?: string;
+  firstStarId?: string;
+  firstSeed?: number;
+  firstPosition?: readonly [number, number, number];
+  firstForward?: readonly [number, number, number];
+  firstUp?: readonly [number, number, number];
+  firstSimTime?: number;
+  firstFlightMode?: FlightMode;
+  firstZoom?: number;
+  firstFovDeg?: number;
+  bookmarkId?: string;
 }
 
 export interface CodexCategoryProgress {

@@ -84,12 +84,14 @@ export function companions(star:BodyDefinition,b:BodyDefinition,c?:BodyDefinitio
 
 export function bodyLabel(body:BodyDefinition):string {
   if(body.stellar) return '恒星 '+body.stellar.kelvin+' K';
+  if(body.kind==='star') return '恒星';
   if(body.kind==='gasgiant') return '气态巨行星';
   switch(body.surfaceStyle){
     case 'ice': return body.parentId?'冰卫星':'冰封行星';
     case 'lunar': return body.parentId?'岩质卫星':'无大气岩星';
     case 'martian': return '荒漠岩星';
     case 'basalt': return '玄武岩行星';
+    case 'volcanic': return '火山行星';
     default: return '温带行星';
   }
 }

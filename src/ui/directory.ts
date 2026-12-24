@@ -1,6 +1,7 @@
 import type { BodyDefinition } from '../universe/bodies.ts';
 import { bodyLabel } from '../universe/companions.ts';
 import type { StellarNeighborhood } from '../universe/sector.ts';
+import type { Vec3 } from '../core/vec3.ts';
 import { OrbitDiagram } from './orbitDiagram.ts';
 import { rangeLabel } from './hud.ts';
 
@@ -16,18 +17,30 @@ export class SystemDirectory {
   private readonly region:StellarNeighborhood;
   private readonly select:(id:string)=>void;
   private readonly distance:(id:string)=>number;
+  private readonly getBodyBadges?: (bodyId: string) => { visited?: boolean; bookmarked?: boolean };
   private readonly diagram:OrbitDiagram;
   private active='';
   private time=0;
   private destination=false;
   private loaded:readonly BodyDefinition[]=[];
-  private rows:{body:BodyDefinition;button:HTMLButtonElement;distance:HTMLElement;status:HTMLElement}[]=[];
+  private rows:{body:BodyDefinition;button:HTMLButtonElement;distance:HTMLElement;status:HTMLElement;badges:HTMLElement}[]=[];
 
-  constructor(region:StellarNeighborhood,select:(id:string)=>void,distance:(id:string)=>number) {
+  private readonly onOpen?: () => void;
+
+  constructor(
+    region:StellarNeighborhood,
+    select:(id:string)=>void,
+    distance:(id:string)=>number,
+    getBodyBadges?: (bodyId: string) => { visited?: boolean; bookmarked?: boolean },
+    bodyPositionAt?: (id: string, time: number) => Vec3,
+    onOpen?: () => void,
+  ) {
     this.region=region;
-    this.diagram=new OrbitDiagram(id=>this.choose(id));
+    this.diagram=new OrbitDiagram(id=>this.choose(id), bodyPositionAt);
     this.select=select;
     this.distance=distance;
+    this.getBodyBadges=getBodyBadges;
+    this.onOpen=onOpen;
     this.toggle.hidden=false;
     this.toggle.onclick=()=>{this.toggle.blur();this.key('KeyM');};
     this.switcher.onclick=()=>{this.switcher.blur();this.key('Digit0');};
@@ -59,6 +72,7 @@ export class SystemDirectory {
         this.loaded=[];
         this.panel.hidden=false;
         this.toggle.setAttribute('aria-expanded','true');
+        this.onOpen?.();
         this.update();
       }
       return true;
@@ -93,8 +107,15 @@ export class SystemDirectory {
       const icon=document.createElement('i');
       icon.className=body.kind==='planet' ? body.surfaceStyle??'temperate' : body.kind;
       const label=document.createElement('span');
-      const code=body.name.slice(host.name.length).trim();
-      label.textContent=(code?code+' · ':'')+bodyLabel(body);
+      const code=body.name.startsWith(host.name+' ')?body.name.slice(host.name.length).trim():'';
+      const displayName=body.kind==='star'
+        ? body.name+' · '+bodyLabel(body)
+        : code
+          ? code+' · '+bodyLabel(body)
+          : body.name+' · '+bodyLabel(body);
+      label.textContent=displayName;
+      const badges=document.createElement('span');
+      label.append(badges);
       const detail=document.createElement('small');
       detail.textContent='半径 '+km.format(body.radius/1000)+' km · '+(body.landable?'可着陆':'不可着陆');
       label.append(detail);
@@ -103,7 +124,7 @@ export class SystemDirectory {
       const nav=document.createElement('span');
       nav.append(status,distance);
       button.append(number,icon,label,nav);
-      return {body,button,distance,status};
+      return {body,button,distance,status,badges};
     });
     this.list.replaceChildren(...this.rows.map(row=>row.button));
   }
@@ -131,6 +152,27 @@ export class SystemDirectory {
       if(row.status.textContent!==status) row.status.textContent=status;
       const text=rangeLabel(this.distance(row.body.id));
       if(row.distance.textContent!==text) row.distance.textContent=text;
+      if(this.getBodyBadges) {
+        const info=this.getBodyBadges(row.body.id);
+        const key=`${info.visited?1:0}${info.bookmarked?1:0}`;
+        if(row.badges.dataset.state!==key) {
+          row.badges.dataset.state=key;
+          row.badges.replaceChildren();
+          if(info.visited) {
+            const v=document.createElement('span');
+            v.className='catalog-badge visited';
+            v.textContent='已访';
+            row.badges.append(v);
+          }
+          if(info.bookmarked) {
+            const b=document.createElement('span');
+            b.className='catalog-badge';
+            b.textContent='★';
+            b.title='已存手账';
+            row.badges.append(b);
+          }
+        }
+      }
     }
   }
 }

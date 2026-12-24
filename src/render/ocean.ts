@@ -69,9 +69,8 @@ export function createOcean(air: AtmosphereNodes, strength: F, sea: number) {
   const distance = length(positionWorld);
   const water = new MeshStandardNodeMaterial();
   const bedDepth = attribute('waterDepth', 'float');
-  const shape = air.shape;
   const fixed = positionWorld.add(air.cameraPlanetPos);
-  const axis = normalize(shape?.kind === 'oblate' ? fixed.mul(vec3(1, (shape.a / shape.b) ** 2, 1)) : fixed);
+  const axis = normalize(fixed.mul(vec3(1, air.axisScaleY.mul(air.axisScaleY), 1)));
   const chop = slope(positionWorld, distance);
   const normal = normalize(axis.add(chop));
   water.normalNode = transformNormalToView(normal);
@@ -80,7 +79,8 @@ export function createOcean(air: AtmosphereNodes, strength: F, sea: number) {
   const reflected = ray.add(normal.mul(mu.mul(2)));
   const sunHeight = dot(axis, sun);
   const illumination = smoothstep(-0.21, 0.32, sunHeight);
-  const orbitWater = smoothstep(25000, 140000, length(air.cameraPlanetPos).sub(air.planetRadius));
+  const camAltitude = length(air.cameraPlanetPos.mul(vec3(1, air.axisScaleY, 1))).sub(air.planetRadius);
+  const orbitWater = smoothstep(25000, 140000, camAltitude);
   const duskWater = smoothstep(-0.14, 0.04, sunHeight).mul(float(1).sub(smoothstep(0.06, 0.32, sunHeight)));
   // 行星近地动漫天空之镜：白天清澈晴空蔚蓝→深钴蓝天顶；黄昏琥珀粉橘→柔薰衣草紫
   const dayHorizon = mix(vec3(0.33, 0.67, 0.97), vec3(0.44, 0.68, 0.90), orbitWater);
@@ -130,7 +130,7 @@ export function createOcean(air: AtmosphereNodes, strength: F, sea: number) {
   water.colorNode = mix(baseWithCaustics, vec3(0.94, 0.98, 1.0), foam)
     .mul(float(1).sub(fresnel))
     .mul(mix(float(1), illumination.mul(0.84).add(0.16),
-      smoothstep(30000, 190000, length(air.cameraPlanetPos).sub(air.planetRadius)).mul(strength)));
+      smoothstep(30000, 190000, camAltitude).mul(strength)));
   const night = vec3(0.0012, 0.0038, 0.008).mul(float(1).sub(illumination))
     .mul(fresnel.add(0.12).add(foam.mul(1.2)));
   water.emissiveNode = reflection.mul(fresnel).add(vec3(0.12, 0.40, 0.42).mul(shallowCaustic).mul(0.16)).add(night);

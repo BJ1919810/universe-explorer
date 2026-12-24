@@ -14,7 +14,11 @@ import {
   type CodexCategory,
   type CodexEntry,
 } from './codexCatalog.ts';
-import type { CodexDiscoveryRecord, CodexObservation } from './codexManager.ts';
+import type {
+  CodexDiscoveryRecord,
+  CodexObservation,
+  CodexObservationContext,
+} from './codexManager.ts';
 import { ATLAS_SPECIES_META, type AtlasGroup } from '../render/ecology/atlasCatalog.ts';
 import { PILOT_ASSETS } from '../render/ecology/pilotCatalog.ts';
 
@@ -1125,6 +1129,7 @@ export interface FullCodexSnapshot {
 
 const LEGACY_WILDS_STORAGE_KEY = 'universe-explorer:codex:v1';
 const FULL_STORAGE_KEY = 'universe-explorer:codex:full:v1';
+const MAX_STORED_THUMBNAILS = 24;
 
 /**
  * 189 款全宇宙自然图鉴状态管理器。
@@ -1134,6 +1139,76 @@ const FULL_STORAGE_KEY = 'universe-explorer:codex:full:v1';
  *   同时将完整 189 款进度保存至 `universe-explorer:codex:full:v1`；
  * - 在无 localStorage 的 Node 单测或隐私模式下安全降级，不抛异常。
  */
+function isFiniteVec3Tuple(raw: unknown): raw is readonly [number, number, number] {
+  return (
+    Array.isArray(raw) &&
+    raw.length === 3 &&
+    typeof raw[0] === 'number' &&
+    typeof raw[1] === 'number' &&
+    typeof raw[2] === 'number' &&
+    Number.isFinite(raw[0]) &&
+    Number.isFinite(raw[1]) &&
+    Number.isFinite(raw[2])
+  );
+}
+
+function applyCodexContext(
+  record: CodexDiscoveryRecord,
+  context: CodexObservationContext | undefined,
+  overwritePose: boolean,
+): boolean {
+  if (!context) return false;
+  let changed = false;
+  if (context.bodyId && (overwritePose || !record.firstBodyId)) {
+    record.firstBodyId = context.bodyId;
+    changed = true;
+  }
+  if (context.starId && (overwritePose || !record.firstStarId)) {
+    record.firstStarId = context.starId;
+    changed = true;
+  }
+  if (context.seed !== undefined && Number.isFinite(context.seed) && (overwritePose || record.firstSeed === undefined)) {
+    record.firstSeed = Math.round(context.seed);
+    changed = true;
+  }
+  if (context.position && (overwritePose || !record.firstPosition)) {
+    record.firstPosition = [context.position[0], context.position[1], context.position[2]];
+    changed = true;
+  }
+  if (context.forward && (overwritePose || !record.firstForward)) {
+    record.firstForward = [context.forward[0], context.forward[1], context.forward[2]];
+    changed = true;
+  }
+  if (context.up && (overwritePose || !record.firstUp)) {
+    record.firstUp = [context.up[0], context.up[1], context.up[2]];
+    changed = true;
+  }
+  if (context.simTime !== undefined && Number.isFinite(context.simTime) && (overwritePose || record.firstSimTime === undefined)) {
+    record.firstSimTime = context.simTime;
+    changed = true;
+  }
+  if (
+    (context.flightMode === 'fly' || context.flightMode === 'walk' || context.flightMode === 'swim') &&
+    (overwritePose || record.firstFlightMode === undefined)
+  ) {
+    record.firstFlightMode = context.flightMode;
+    changed = true;
+  }
+  if (context.zoom !== undefined && Number.isFinite(context.zoom) && (overwritePose || record.firstZoom === undefined)) {
+    record.firstZoom = Math.max(1, Math.min(10, context.zoom));
+    changed = true;
+  }
+  if (context.fovDeg !== undefined && Number.isFinite(context.fovDeg) && (overwritePose || record.firstFovDeg === undefined)) {
+    record.firstFovDeg = Math.max(10, Math.min(120, context.fovDeg));
+    changed = true;
+  }
+  if (context.bookmarkId && (overwritePose || !record.bookmarkId)) {
+    record.bookmarkId = context.bookmarkId;
+    changed = true;
+  }
+  return changed;
+}
+
 export class FullCodexStore {
   private readonly records = new Map<string, CodexDiscoveryRecord>();
   private readonly persist: boolean;
@@ -1148,10 +1223,32 @@ export class FullCodexStore {
     samples: readonly CodexObservation[],
     bodyName: string,
     mode: 'proximity' | 'scan' = 'proximity',
+    thumbnailDataUrl?: string,
+    context?: CodexObservationContext,
   ): FullCodexEntry[] {
     const mult = mode === 'scan' ? 1.85 : 1.0;
     const newlyUnlocked: FullCodexEntry[] = [];
     let dirty = false;
+    let thumbCount = 0;
+    if (thumbnailDataUrl) {
+      for (const r of this.records.values()) if (r.thumbnailDataUrl) thumbCount++;
+    }
+
+    // 防止广域扫描将同一张远景缩略图复制到 20+ 条目：仅选距相机最近的 1 条待配图条目挂载环境照
+    let ambientThumbTargetId: string | null = null;
+    if (thumbnailDataUrl && thumbCount < MAX_STORED_THUMBNAILS) {
+      let bestDist = Infinity;
+      for (const s of samples) {
+        const entry = FULL_CODEX_BY_ID.get(s.id);
+        if (!entry || s.distance > entry.scanRadius * mult) continue;
+        const existing = this.records.get(entry.id);
+        if (existing?.thumbnailDataUrl) continue;
+        if (s.distance < bestDist) {
+          bestDist = s.distance;
+          ambientThumbTargetId = entry.id;
+        }
+      }
+    }
 
     for (const s of samples) {
       const entry = FULL_CODEX_BY_ID.get(s.id);
@@ -1160,23 +1257,87 @@ export class FullCodexStore {
 
       const existing = this.records.get(entry.id);
       if (existing === undefined) {
-        this.records.set(entry.id, {
+        const record: CodexDiscoveryRecord = {
           id: entry.id,
           firstBody: bodyName,
           firstSeenAt: Date.now(),
           count: 1,
-        });
+        };
+        applyCodexContext(record, context, true);
+        if (thumbnailDataUrl && entry.id === ambientThumbTargetId && thumbCount < MAX_STORED_THUMBNAILS) {
+          record.thumbnailDataUrl = thumbnailDataUrl;
+          record.photoKind = context?.photoKind ?? 'ambient';
+          thumbCount++;
+        }
+        this.records.set(entry.id, record);
         newlyUnlocked.push(entry);
         dirty = true;
-      } else if (mode === 'scan') {
-        existing.count++;
-        dirty = true;
+      } else {
+        if (applyCodexContext(existing, context, false)) dirty = true;
+        if (
+          thumbnailDataUrl &&
+          !existing.thumbnailDataUrl &&
+          entry.id === ambientThumbTargetId &&
+          thumbCount < MAX_STORED_THUMBNAILS
+        ) {
+          existing.thumbnailDataUrl = thumbnailDataUrl;
+          existing.photoKind = context?.photoKind ?? 'ambient';
+          thumbCount++;
+          dirty = true;
+        }
+        if (mode === 'scan') {
+          existing.count++;
+          dirty = true;
+        }
       }
     }
 
     if (mode === 'scan') this.lastScanCount++;
     if (dirty && this.persist) this.saveToStorage();
     return newlyUnlocked;
+  }
+
+  /** 精察特写收录：升级/写入特写缩略图并更新精确回访坐标。 */
+  recordCloseup(
+    entryId: string,
+    bodyName: string,
+    thumbnailDataUrl: string | undefined,
+    context: CodexObservationContext,
+  ): { entry: FullCodexEntry; isNew: boolean } | null {
+    const entry = FULL_CODEX_BY_ID.get(entryId);
+    if (!entry) return null;
+
+    const validThumb =
+      typeof thumbnailDataUrl === 'string' && thumbnailDataUrl.startsWith('data:image/')
+        ? thumbnailDataUrl
+        : undefined;
+
+    const existing = this.records.get(entry.id);
+    if (existing === undefined) {
+      const record: CodexDiscoveryRecord = {
+        id: entry.id,
+        firstBody: bodyName,
+        firstSeenAt: Date.now(),
+        count: 1,
+      };
+      applyCodexContext(record, context, true);
+      if (validThumb) {
+        record.thumbnailDataUrl = validThumb;
+        record.photoKind = 'closeup';
+      }
+      this.records.set(entry.id, record);
+      if (this.persist) this.saveToStorage();
+      return { entry, isNew: true };
+    }
+
+    existing.count++;
+    applyCodexContext(existing, context, true);
+    if (validThumb) {
+      existing.thumbnailDataUrl = validThumb;
+      existing.photoKind = 'closeup';
+    }
+    if (this.persist) this.saveToStorage();
+    return { entry, isNew: false };
   }
 
   isUnlocked(id: string): boolean {
@@ -1268,23 +1429,71 @@ export class FullCodexStore {
       const id = (item as { id: string }).id;
       if (!FULL_CODEX_BY_ID.has(id)) continue;
 
-      const rec = item as { id: string; firstBody?: unknown; firstSeenAt?: unknown; count?: unknown };
+      const rec = item as {
+        id: string;
+        firstBody?: unknown;
+        firstSeenAt?: unknown;
+        count?: unknown;
+        thumbnailDataUrl?: unknown;
+        photoKind?: unknown;
+        firstBodyId?: unknown;
+        firstStarId?: unknown;
+        firstSeed?: unknown;
+        firstPosition?: unknown;
+        firstForward?: unknown;
+        firstUp?: unknown;
+        firstSimTime?: unknown;
+        firstFlightMode?: unknown;
+        firstZoom?: unknown;
+        firstFovDeg?: unknown;
+        bookmarkId?: unknown;
+      };
       const firstBody = typeof rec.firstBody === 'string' ? rec.firstBody : '未知天体';
       const firstSeenAt = typeof rec.firstSeenAt === 'number' && Number.isFinite(rec.firstSeenAt)
         ? rec.firstSeenAt
         : Date.now();
       const count = typeof rec.count === 'number' && rec.count > 0 ? Math.floor(rec.count) : 1;
+      const thumb = typeof rec.thumbnailDataUrl === 'string' && rec.thumbnailDataUrl.startsWith('data:image/')
+        ? rec.thumbnailDataUrl
+        : undefined;
+      const photoKind = rec.photoKind === 'closeup' || rec.photoKind === 'ambient' ? rec.photoKind : undefined;
+      const ctx: CodexObservationContext = {
+        ...(typeof rec.firstBodyId === 'string' && rec.firstBodyId.length > 0 ? { bodyId: rec.firstBodyId } : {}),
+        ...(typeof rec.firstStarId === 'string' && rec.firstStarId.length > 0 ? { starId: rec.firstStarId } : {}),
+        ...(typeof rec.firstSeed === 'number' && Number.isFinite(rec.firstSeed) ? { seed: Math.round(rec.firstSeed) } : {}),
+        ...(isFiniteVec3Tuple(rec.firstPosition) ? { position: rec.firstPosition } : {}),
+        ...(isFiniteVec3Tuple(rec.firstForward) ? { forward: rec.firstForward } : {}),
+        ...(isFiniteVec3Tuple(rec.firstUp) ? { up: rec.firstUp } : {}),
+        ...(typeof rec.firstSimTime === 'number' && Number.isFinite(rec.firstSimTime) ? { simTime: rec.firstSimTime } : {}),
+        ...(rec.firstFlightMode === 'fly' || rec.firstFlightMode === 'walk' || rec.firstFlightMode === 'swim'
+          ? { flightMode: rec.firstFlightMode } : {}),
+        ...(typeof rec.firstZoom === 'number' && Number.isFinite(rec.firstZoom) ? { zoom: rec.firstZoom } : {}),
+        ...(typeof rec.firstFovDeg === 'number' && Number.isFinite(rec.firstFovDeg) ? { fovDeg: rec.firstFovDeg } : {}),
+        ...(typeof rec.bookmarkId === 'string' && rec.bookmarkId.length > 0 ? { bookmarkId: rec.bookmarkId } : {}),
+      };
 
       const prev = this.records.get(id);
       if (prev === undefined) {
-        this.records.set(id, { id, firstBody, firstSeenAt, count });
+        const nextRec: CodexDiscoveryRecord = { id, firstBody, firstSeenAt, count };
+        if (thumb) nextRec.thumbnailDataUrl = thumb;
+        if (photoKind) nextRec.photoKind = photoKind;
+        applyCodexContext(nextRec, ctx, true);
+        this.records.set(id, nextRec);
       } else {
-        this.records.set(id, {
+        const preferIncomingCloseup = photoKind === 'closeup' && prev.photoKind !== 'closeup' && !!thumb;
+        const mergedThumb = preferIncomingCloseup ? thumb : (prev.thumbnailDataUrl ?? thumb);
+        const mergedKind = preferIncomingCloseup ? 'closeup' : (prev.photoKind ?? photoKind);
+        const nextRec: CodexDiscoveryRecord = {
+          ...prev,
           id,
           firstBody: prev.firstSeenAt <= firstSeenAt ? prev.firstBody : firstBody,
           firstSeenAt: Math.min(prev.firstSeenAt, firstSeenAt),
           count: Math.max(prev.count, count),
-        });
+        };
+        if (mergedThumb) nextRec.thumbnailDataUrl = mergedThumb;
+        if (mergedKind) nextRec.photoKind = mergedKind;
+        applyCodexContext(nextRec, ctx, preferIncomingCloseup);
+        this.records.set(id, nextRec);
       }
     }
   }
@@ -1300,14 +1509,23 @@ export class FullCodexStore {
   }
 
   private saveToStorage(): void {
+    if (typeof localStorage === 'undefined') return;
+    const allValues = [...this.records.values()];
+    const wildsValues = allValues
+      .filter((r) => CODEX_BY_ID.has(r.id))
+      .map(({ id, firstBody, firstSeenAt, count }) => ({ id, firstBody, firstSeenAt, count }));
     try {
-      if (typeof localStorage === 'undefined') return;
-      const allValues = [...this.records.values()];
       localStorage.setItem(FULL_STORAGE_KEY, JSON.stringify(allValues));
-      const wildsValues = allValues.filter((r) => CODEX_BY_ID.has(r.id));
       localStorage.setItem(LEGACY_WILDS_STORAGE_KEY, JSON.stringify(wildsValues));
     } catch {
-      // 配额满或隐私模式静默忽略
+      // 配额满时剥离缩略图，保留图鉴进度与回访坐标
+      try {
+        const stripped = allValues.map(({ thumbnailDataUrl: _t, ...rest }) => rest);
+        localStorage.setItem(FULL_STORAGE_KEY, JSON.stringify(stripped));
+        localStorage.setItem(LEGACY_WILDS_STORAGE_KEY, JSON.stringify(wildsValues));
+      } catch {
+        // 隐私模式静默忽略
+      }
     }
   }
 }

@@ -9,10 +9,11 @@
 
 import {
   BufferGeometry,
+  Color,
   CylinderGeometry,
-  DodecahedronGeometry,
   DoubleSide,
   Float32BufferAttribute,
+  IcosahedronGeometry,
   InstancedMesh,
   Object3D,
   Quaternion,
@@ -39,7 +40,7 @@ import {
   supportsTrees,
 } from './scatterGrid.ts';
 import { createDistantScatter, type ScatterTiles } from './distantScatter.ts';
-import { woodland } from './woodland.ts';
+import { woodlandForestDetail } from './woodland.ts';
 
 /** 近景草丛、岩石与树的实例上限（兼顾高密度观感与稳定帧率）。 */
 const GRASS_MAX = 3400;
@@ -111,24 +112,32 @@ export interface ScatterLayer {
   dispose(): void;
 }
 
-// 10 片宽叶动漫风草簇（10 三角形/实例）：内叶挺拔、外叶舒展，根部沉地压暗、叶尖暖阳提亮，
-// 显著提升 15–120 m 中近景可读性，不再像细针一样在 5 m 外消失。
+// 22 片三簇式动漫风草丛（22 三角形/实例，最高 0.62 m，覆盖约 1.5 m 直径）：
+// 错落三小簇打破「单点稀疏小撮」感，根部沉地冷影、叶尖暖阳提亮。
 const grassTuft = (): BufferGeometry => {
   const positions: number[] = [];
   const colors: number[] = [];
-  for (let i = 0; i < 10; i++) {
-    const angle = i * Math.PI * (3 - Math.sqrt(5));
-    const x = Math.cos(angle), z = Math.sin(angle);
-    const root = 0.02 + 0.024 * i;
-    const tip = 0.08 + 0.056 * i;
-    const width = 0.044 + 0.008 * (i % 3);
-    const height = 0.64 - 0.032 * i;
-    positions.push(
-      root * x - width * z, -0.06, root * z + width * x,
-      root * x + width * z, -0.06, root * z - width * x,
-      tip * x, height, tip * z,
-    );
-    colors.push(0.28, 0.42, 0.24, 0.28, 0.42, 0.24, 1.38, 1.24, 0.82);
+  const clumps: readonly [number, number, number, number][] = [
+    [0.0, 0.0, 10, 1.0],
+    [-0.36, 0.22, 6, 0.86],
+    [0.34, -0.24, 6, 0.82],
+  ];
+  for (let c = 0; c < clumps.length; c++) {
+    const [ox, oz, count, hScale] = clumps[c]!;
+    for (let i = 0; i < count; i++) {
+      const angle = (i + c * 2.1) * Math.PI * (3 - Math.sqrt(5));
+      const x = Math.cos(angle), z = Math.sin(angle);
+      const root = 0.02 + 0.022 * i;
+      const tip = 0.09 + 0.058 * i;
+      const width = 0.048 + 0.010 * (i % 3);
+      const height = Math.min(0.62, (0.60 - 0.032 * i) * hScale);
+      positions.push(
+        ox + root * x - width * z, -0.06, oz + root * z + width * x,
+        ox + root * x + width * z, -0.06, oz + root * z - width * x,
+        ox + tip * x, height, oz + tip * z,
+      );
+      colors.push(0.24, 0.38, 0.24, 0.24, 0.38, 0.24, 1.42, 1.30, 0.78);
+    }
   }
   const g = new BufferGeometry();
   g.setAttribute('position', new Float32BufferAttribute(positions, 3));
@@ -138,41 +147,58 @@ const grassTuft = (): BufferGeometry => {
 };
 
 /**
- * 动漫唯美风格化圆润多簇树冠（替代旧尖顶纸锥 LatheGeometry）：
- * 5 团错落圆润多面体云团，带暖阳顶光亮黄绿 → 清凉青绿冷底影顶点色，
- * 与高模阔叶/樱/樟/桦树林画风浑然一体。
+ * 手绘动漫风 7 簇蓬松层次树冠（球形+向上柔化法线，消除硬边低多边形折面）：
+ * 底裙青绿冷影 → 中层翠绿 → 顶冠暖阳嫩黄绿，光照平滑包裹如吉卜力/新海诚笔触。
  */
 const stylizedCanopyGeometry = (): BufferGeometry => {
   const puffs: readonly [number, number, number, number, number, number][] = [
-    [0, 0.78, 0, 0.30, 0.24, 0.30],
-    [-0.19, 0.56, 0.14, 0.25, 0.20, 0.25],
-    [0.20, 0.54, 0.11, 0.24, 0.19, 0.24],
-    [0.04, 0.58, -0.19, 0.26, 0.21, 0.26],
-    [-0.08, 0.42, -0.04, 0.27, 0.17, 0.27],
+    [0, 0.80, 0, 0.28, 0.23, 0.28],
+    [-0.22, 0.59, 0.14, 0.24, 0.19, 0.24],
+    [0.23, 0.57, 0.10, 0.23, 0.18, 0.23],
+    [0.05, 0.62, -0.21, 0.25, 0.20, 0.25],
+    [-0.18, 0.44, -0.14, 0.24, 0.17, 0.24],
+    [0.16, 0.43, -0.12, 0.23, 0.16, 0.23],
+    [-0.02, 0.44, 0.20, 0.25, 0.17, 0.25],
   ];
   const parts: BufferGeometry[] = [];
   for (const [cx, cy, cz, sx, sy, sz] of puffs) {
-    const raw = new DodecahedronGeometry(1, 0);
+    const raw = new IcosahedronGeometry(1, 1);
     const g = raw.index ? raw.toNonIndexed() : raw;
     if (g !== raw) raw.dispose();
     g.scale(sx, sy, sz);
     g.translate(cx, cy, cz);
     const pos = g.getAttribute('position');
     const col = new Float32Array(pos.count * 3);
+    const norm = new Float32Array(pos.count * 3);
     for (let i = 0; i < pos.count; i++) {
-      const y = pos.getY(i);
-      const t = Math.max(0, Math.min(1, (y - 0.24) / 0.78));
-      // 顶面明快暖阳嫩黄绿，底面清透青绿冷影（去灰去黑）
-      col[i * 3] = 0.46 + t * 0.62;
-      col[i * 3 + 1] = 0.66 + t * 0.50;
-      col[i * 3 + 2] = 0.48 + t * 0.26;
+      const vx = pos.getX(i);
+      const vy = pos.getY(i);
+      const vz = pos.getZ(i);
+      // 球心向外 + 向上 28% 的动漫树冠法线柔化：彻底去除尖锐三角形明暗切面
+      const rx = vx;
+      const ry = vy - 0.56;
+      const rz = vz;
+      const rl = Math.hypot(rx, ry, rz) || 1;
+      let nx = (rx / rl) * 0.72;
+      let ny = (ry / rl) * 0.72 + 0.28;
+      let nz = (rz / rl) * 0.72;
+      const nl = Math.hypot(nx, ny, nz) || 1;
+      nx /= nl; ny /= nl; nz /= nl;
+      norm[i * 3] = nx; norm[i * 3 + 1] = ny; norm[i * 3 + 2] = nz;
+
+      const t = Math.max(0, Math.min(1, (vy - 0.26) / 0.78));
+      const crest = t * t;
+      // 青绿冷影 → 翠绿中调 → 暖阳嫩黄绿高光
+      col[i * 3] = 0.30 + t * 0.36 + crest * 0.46;
+      col[i * 3 + 1] = 0.50 + t * 0.42 + crest * 0.32;
+      col[i * 3 + 2] = 0.42 + t * 0.14 + crest * 0.16;
     }
+    g.setAttribute('normal', new Float32BufferAttribute(norm, 3));
     g.setAttribute('color', new Float32BufferAttribute(col, 3));
     parts.push(g);
   }
   const merged = mergeGeometries(parts, false)!;
   for (const p of parts) p.dispose();
-  merged.computeVertexNormals();
   return merged;
 };
 
@@ -197,14 +223,14 @@ export const createScatterLayer = (spinAxis: Vec3): ScatterLayer => {
   const canopyGeo = stylizedCanopyGeometry();
   const canopyMat = new MeshStandardNodeMaterial();
   canopyMat.side = DoubleSide;
-  canopyMat.color.setHex(0x69944c);
+  canopyMat.color.setHex(0x5d8448);
   canopyMat.vertexColors = true;
   canopyMat.roughnessNode = float(0.86);
   canopyMat.metalnessNode = float(0);
-  const trunkGeo = new CylinderGeometry(0.036, 0.056, 0.48, 6);
+  const trunkGeo = new CylinderGeometry(0.032, 0.068, 0.48, 7);
   trunkGeo.translate(0, 0.20, 0);
   const trunkMat = new MeshStandardNodeMaterial();
-  trunkMat.colorNode = color(0x5a412d);
+  trunkMat.color.setHex(0x5a412d);
   trunkMat.roughnessNode = float(0.92);
   trunkMat.metalnessNode = float(0);
 
@@ -230,6 +256,11 @@ export const createScatterLayer = (spinAxis: Vec3): ScatterLayer => {
     firstDist: -1, firstDy: 0, camHeight: 0,
   };
   const dummy = new Object3D();
+  const tmpColor = new Color();
+  const sunlitGrassA = new Color(0xa2c65e);
+  const sunlitGrassB = new Color(0xb8cc66);
+  const shadeGrassA = new Color(0x567b48);
+  const shadeGrassB = new Color(0x6b9050);
   const up = new Vector3(0, 1, 0);
   const qTilt = new Quaternion();
   const qYaw = new Quaternion();
@@ -249,7 +280,7 @@ export const createScatterLayer = (spinAxis: Vec3): ScatterLayer => {
     if (agl > SCATTER_RADIUS) {
       obstacles.length = 0;
       distant.update(cameraPos, ground, cameraPos, agl);
-      if (anchor !== null) {
+      if (anchor !== null || meshes.some((m) => m.count > 0)) {
         for (const m of meshes) m.count = 0;
         lastStats = {
           cells: 0, near: 0, typed: 0, aboveWater: 0, grass: 0, rock: 0, tree: 0, suppressed: 0,
@@ -341,9 +372,14 @@ export const createScatterLayer = (spinAxis: Vec3): ScatterLayer => {
             treeCandidate &&
             ground.treeSuppressWeight !== undefined &&
             scatterSuppressed(face, ix, iy, ground.treeSuppressWeight(pd));
+          const fd = (treeCandidate || grassPick) ? woodlandForestDetail(pd, a) : null;
           const isTree = !treeTakenOver && treeCandidate && cl && supportsTrees(above, cl.temperature, cl.moisture) &&
-            cell.habitat < 0.15 + 0.85 * woodland(pd, a);
-          const isGrass = grassPick && cl && cl.moisture > 0.35 && cl.temperature > 0.22 && above < 3400;
+            cell.habitat < 0.15 + 0.85 * fd!.canopy;
+          const thinGrassInShade = fd !== null && (
+            (fd.canopy > 0.65 && cell.habitat > 0.58) ||
+            (fd.soil > 0.58 && cell.habitat > 0.45)
+          );
+          const isGrass = grassPick && !thinGrassInShade && cl && cl.moisture > 0.35 && cl.temperature > 0.22 && above < 3400;
           const isRock = rockPick;
           if (!isGrass && !isRock && !isTree) continue;
           nTyped++;
@@ -352,7 +388,11 @@ export const createScatterLayer = (spinAxis: Vec3): ScatterLayer => {
           const wy = base[1] + pd[1] * h;
           const wz = base[2] + pd[2] * h;
 
-          if (!isGrass && ground.tiles && distance([wx, wy, wz], cameraPos) >= cell.split) continue;
+          const camDist = distance([wx, wy, wz], cameraPos);
+          if (!isGrass && ground.tiles && camDist >= cell.split + 18) continue;
+          const splitFade = (!isGrass && ground.tiles)
+            ? Math.min(1, Math.max(0, (cell.split + 18 - camDist) / 36))
+            : 1;
           dummy.position.set(wx - cameraPos[0], wy - cameraPos[1], wz - cameraPos[2]);
           radial.set(pd[0], pd[1], pd[2]);
           qTilt.setFromUnitVectors(up, radial);
@@ -364,7 +404,9 @@ export const createScatterLayer = (spinAxis: Vec3): ScatterLayer => {
               (CLIMATE_THRESHOLDS.borealTemperature - CLIMATE_THRESHOLDS.snowTemperature)));
             const fade = Math.min(1, Math.max(0, (SCATTER_RADIUS - dummy.position.length()) / 55));
             if (fade <= 0) continue;
-            dummy.scale.set(scale * fade, scale * (0.42 + 0.68 * growth) * (0.35 + 0.65 * fade), scale * fade);
+            const canopyNow = fd?.canopy ?? 0;
+            const widthSpread = scale * (1.28 - 0.35 * canopyNow) * fade;
+            dummy.scale.set(widthSpread, scale * (0.42 + 0.68 * growth) * (0.35 + 0.65 * fade), widthSpread);
             dummy.updateMatrix();
             if (firstDist < 0) {
               firstDist = dummy.position.length();
@@ -372,10 +414,22 @@ export const createScatterLayer = (spinAxis: Vec3): ScatterLayer => {
               camHeight = height;
             }
             grass.setMatrixAt(gi, dummy.matrix);
+            const tVar = density;
+            const sunCol = tmpColor.copy(sunlitGrassA).lerp(sunlitGrassB, tVar);
+            const shadeR = shadeGrassA.r + (shadeGrassB.r - shadeGrassA.r) * tVar;
+            const shadeG = shadeGrassA.g + (shadeGrassB.g - shadeGrassA.g) * tVar;
+            const shadeB = shadeGrassA.b + (shadeGrassB.b - shadeGrassA.b) * tVar;
+            const kShade = Math.max(0, Math.min(1, (canopyNow - 0.22) / 0.48));
+            tmpColor.setRGB(
+              sunCol.r + (shadeR - sunCol.r) * kShade,
+              sunCol.g + (shadeG - sunCol.g) * kShade,
+              sunCol.b + (shadeB - sunCol.b) * kShade,
+            );
+            grass.setColorAt(gi, tmpColor);
             gi++;
           } else if (isTree && ti < TREE_MAX) {
-            const treeH = cell.height;
-            dummy.scale.set(treeH * 0.44, treeH, treeH * 0.44);
+            const treeH = cell.height * splitFade;
+            dummy.scale.set(treeH * 0.56, treeH, treeH * 0.56);
             dummy.updateMatrix();
             treeCanopy.setMatrixAt(ti, dummy.matrix);
             treeTrunk.setMatrixAt(ti, dummy.matrix);
@@ -384,7 +438,7 @@ export const createScatterLayer = (spinAxis: Vec3): ScatterLayer => {
             ti++;
           } else if (isRock && ri < ROCK_MAX) {
             // 与 distantScatter.ts 统一多尺度岩石几何尺寸，交接无缝零跳变
-            const size = cell.rockSize;
+            const size = cell.rockSize * splitFade;
             const sy = ground.barren ? size * (0.32 + density * 0.52) : size * (0.42 + density * 0.36);
             dummy.scale.set(size * scale, sy, size * 0.84);
             dummy.updateMatrix();
@@ -413,6 +467,7 @@ export const createScatterLayer = (spinAxis: Vec3): ScatterLayer => {
       grass: gi, rock: ri, tree: ti, suppressed: nSuppressed, firstDist, firstDy, camHeight,
     };
     grass.instanceMatrix.needsUpdate = true;
+    if (grass.instanceColor && gi > 0) grass.instanceColor.needsUpdate = true;
     rock.instanceMatrix.needsUpdate = true;
     treeCanopy.instanceMatrix.needsUpdate = true;
     treeTrunk.instanceMatrix.needsUpdate = true;
@@ -433,10 +488,8 @@ export const createScatterLayer = (spinAxis: Vec3): ScatterLayer => {
     },
     setObstacleProvider(provider) { obstacleProvider = provider; },
     setPilotTint(active) {
-      canopyMat.color.setHex(active ? 0x5c8b68 : 0x69944c);
-      canopyMat.needsUpdate = true;
-      trunkMat.colorNode = color(active ? 0x4e4434 : 0x4e3e2d);
-      trunkMat.needsUpdate = true;
+      canopyMat.color.setHex(active ? 0x5c8b68 : 0x5d8448);
+      trunkMat.color.setHex(active ? 0x4e4434 : 0x5a412d);
       distant.setPilotTint(active);
     },
     distant,
@@ -459,6 +512,11 @@ export const createScatterLayer = (spinAxis: Vec3): ScatterLayer => {
       framesSinceBuild = 0;
       detailed = new Set();
       obstacles.length = 0;
+      for (const m of meshes) m.count = 0;
+      lastStats = {
+        cells: 0, near: 0, typed: 0, aboveWater: 0, grass: 0, rock: 0, tree: 0, suppressed: 0,
+        firstDist: -1, firstDy: 0, camHeight: 0,
+      };
       distant.clear();
     },
     stats: () => ({ ...lastStats }),

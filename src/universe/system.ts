@@ -121,7 +121,7 @@ export interface SystemModel {
   /** 天体影响球半径（米，Laplace SOI）。 */
   sphereOfInfluence(bodyId: string): number;
   /** 给定位姿（system 系）判定它属于哪个天体。 */
-  activeBodyAt(systemPosition: Vec3, time: number, outside?: 'nearest'|'star'): string;
+  activeBodyAt(systemPosition: Vec3, time: number, outside?: 'nearest'|'star', currentId?: string): string;
   /** 天体参考系链。 */
   framesAtBody(bodyId: string, time: number): SystemFrames;
 
@@ -192,7 +192,7 @@ export const createSystem = (
   for (const b of bodies) {
     const primary=b.parentId===undefined ? star : byId.get(b.parentId);
     if(!primary || (b.parentId!==undefined &&
-        (primary===b || primary.parentId!==undefined || !primary.orbit || !b.orbit)))
+        (primary===b || primary.parentId!==undefined || (!ephemeris && (!primary.orbit || !b.orbit)))))
       throw Error('invalid satellite parent for '+b.id);
     soiById.set(b.id, ephemeris?.sphereOfInfluence(b.id) ?? sphereOfInfluenceOf(b, primary.mass));
   }
@@ -260,7 +260,12 @@ export const createSystem = (
    * 规则：优先取「位置落在其影响球内」的天体；都不在时取最近的天体。
    * 恒星的影响球按无穷处理，但排在最后，因此行星内优先归行星。
    */
-  const activeBodyAt = (systemPosition: Vec3, time: number, outside:'nearest'|'star'='nearest'): string => {
+  const activeBodyAt = (
+    systemPosition: Vec3,
+    time: number,
+    outside: 'nearest' | 'star' = 'nearest',
+    currentId?: string,
+  ): string => {
     let bestId = star.id;
     let bestDist = Number.POSITIVE_INFINITY;
     for (const b of bodies) {
@@ -271,10 +276,12 @@ export const createSystem = (
         systemPosition[1] - pos[1],
         systemPosition[2] - pos[2],
       );
-      const soi = soiById.get(b.id)!;
+      const baseSoi = soiById.get(b.id)!;
+      // Add 6% exit hysteresis when already inside b's SOI to prevent boundary thrashing.
+      const soi = b.id === currentId ? baseSoi * 1.06 : baseSoi;
       // Inside overlapping parent/satellite spheres the satellite takes precedence.
-      if (b.parentId && d<soi) return b.id;
-      const score = ephemeris ? soi : d;
+      if (b.parentId && d < soi) return b.id;
+      const score = ephemeris ? baseSoi : d;
       if (d < soi && score < bestDist) {
         bestDist = score;
         bestId = b.id;

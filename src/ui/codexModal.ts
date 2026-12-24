@@ -9,9 +9,12 @@ import {
   FULL_CODEX_CATEGORY_LABELS,
   FULL_CODEX_ENTRIES,
   type FullCodexCategory,
+  type FullCodexEntry,
   type FullCodexSnapshot,
   type FullCodexStore,
 } from '../codex/atlasCodexCatalog.ts';
+import type { CodexDiscoveryRecord } from '../codex/codexManager.ts';
+import type { CodexHabitatAction } from '../codex/habitatResolver.ts';
 
 type FilterTab = 'all' | FullCodexCategory;
 
@@ -32,6 +35,9 @@ const TABS: readonly { id: FilterTab; label: string }[] = [
 export interface CodexModalCallbacks {
   readonly onScan: () => void;
   readonly onGotoPreset: (presetId: string) => void;
+  readonly onNavigateBody?: (bodyId: string, label: string) => void;
+  readonly onRevisitCodex?: (rec: Readonly<CodexDiscoveryRecord>, label: string) => void;
+  readonly resolveHabitat?: (entry: FullCodexEntry) => CodexHabitatAction;
 }
 
 export class CodexModal {
@@ -123,7 +129,14 @@ export class CodexModal {
   syncBadge(flash = false): void {
     const snap: FullCodexSnapshot = this.codex.snapshot();
     if (this.toggleBtn) {
-      this.toggleBtn.textContent = `U 图鉴 ${snap.unlockedCount}/${snap.totalCount}`;
+      this.toggleBtn.textContent = '';
+      const kbd = document.createElement('kbd');
+      kbd.className = 'ue-nav-kbd';
+      kbd.textContent = 'U';
+      const label = document.createElement('span');
+      label.textContent = `图鉴 ${snap.unlockedCount}/${snap.totalCount}`;
+      this.toggleBtn.append(kbd, label);
+      this.toggleBtn.setAttribute('aria-label', `万物有灵图鉴 ${snap.unlockedCount}/${snap.totalCount}（快捷键 U）`);
       if (flash) {
         this.toggleBtn.classList.add('flash');
         if (this.badgeTimer !== null) window.clearTimeout(this.badgeTimer);
@@ -188,7 +201,9 @@ export class CodexModal {
       badge.textContent = FULL_CODEX_CATEGORY_LABELS[entry.category];
       const status = document.createElement('span');
       status.className = 'codex-status';
-      status.textContent = unlocked ? `已收录 · ${rec.count} 次` : '未探索';
+      status.textContent = unlocked
+        ? `${rec.photoKind === 'closeup' ? '已收录 · 特写' : '已收录'} · ${rec.count} 次`
+        : '未探索';
       head.append(badge, status);
 
       const title = document.createElement('h4');
@@ -203,7 +218,16 @@ export class CodexModal {
       body.className = 'codex-card-desc';
       body.textContent = unlocked ? entry.summary : entry.hint;
 
-      card.append(head, title, habitat, body);
+      card.append(head);
+      if (unlocked && rec.thumbnailDataUrl) {
+        const img = document.createElement('img');
+        img.className = 'codex-card-thumb';
+        img.src = rec.thumbnailDataUrl;
+        img.alt = entry.label;
+        img.loading = 'lazy';
+        card.append(img);
+      }
+      card.append(title, habitat, body);
 
       const preset = entry.recommendedPreset;
       if (unlocked) {
@@ -211,11 +235,77 @@ export class CodexModal {
         foot.className = 'codex-card-foot';
         foot.textContent = `首见于 · ${rec.firstBody}`;
         card.append(foot);
+
+        const canRevisit = !!(
+          rec.firstBodyId &&
+          rec.firstPosition &&
+          rec.firstForward &&
+          rec.firstUp &&
+          this.callbacks.onRevisitCodex
+        );
+        const canNav = !!(rec.firstBodyId && this.callbacks.onNavigateBody);
+        if (canRevisit || canNav) {
+          const actions = document.createElement('div');
+          actions.className = 'codex-card-actions';
+          if (canRevisit) {
+            const revisitBtn = document.createElement('button');
+            revisitBtn.type = 'button';
+            revisitBtn.className = 'codex-goto';
+            revisitBtn.textContent = '回访发现地 ↗';
+            revisitBtn.addEventListener('click', () => {
+              this.close();
+              this.callbacks.onRevisitCodex?.(rec, entry.label);
+            });
+            actions.append(revisitBtn);
+          }
+          if (canNav) {
+            const navBtn = document.createElement('button');
+            navBtn.type = 'button';
+            navBtn.className = 'codex-goto codex-goto-secondary';
+            navBtn.textContent = '设为航向';
+            navBtn.title = `设定航向：${rec.firstBody}`;
+            navBtn.addEventListener('click', () => {
+              this.close();
+              this.callbacks.onNavigateBody?.(rec.firstBodyId!, rec.firstBody);
+            });
+            actions.append(navBtn);
+          }
+          card.append(actions);
+        }
+      } else if (this.callbacks.resolveHabitat) {
+        const action = this.callbacks.resolveHabitat(entry);
+        if (action.kind === 'preset') {
+          const go = document.createElement('button');
+          go.type = 'button';
+          go.className = 'codex-goto';
+          go.textContent = action.buttonLabel;
+          go.addEventListener('click', () => {
+            this.close();
+            this.callbacks.onGotoPreset(action.presetId);
+          });
+          card.append(go);
+        } else if (action.kind === 'navigate' && this.callbacks.onNavigateBody) {
+          const go = document.createElement('button');
+          go.type = 'button';
+          go.className = 'codex-goto';
+          go.textContent = action.buttonLabel;
+          go.title = `设定航向：${action.bodyLabel}`;
+          go.addEventListener('click', () => {
+            this.close();
+            this.callbacks.onNavigateBody?.(action.bodyId, action.bodyLabel);
+          });
+          card.append(go);
+        } else {
+          const note = document.createElement('div');
+          note.className = 'codex-card-foot';
+          note.textContent = action.kind === 'hint-only' ? action.note : `栖息环境 · ${entry.habitat}`;
+          card.append(note);
+        }
       } else if (preset) {
         const go = document.createElement('button');
         go.type = 'button';
         go.className = 'codex-goto';
-        go.textContent = '前往栖息地探索 ↗';
+        go.textContent = '快速取景（跳转） ↗';
         go.addEventListener('click', () => {
           this.close();
           this.callbacks.onGotoPreset(preset);

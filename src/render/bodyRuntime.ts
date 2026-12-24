@@ -68,30 +68,42 @@ export class BodyRuntime {
     this.terrain = createTerrainSource(this.descriptor);
     const atmo = body.atmosphere ?? FALLBACK_ATMOSPHERE;
     const old=options.retiring;
-    // The b planets share one atmosphere definition and ocean model. Transfer
-    // their compiled node graphs only. Geometry, samples and workers stay local.
-    if(old && old.ownsVisuals && old.scene===scene && body.atmosphere &&
-      body.atmosphere===old.body.atmosphere && !body.surfaceStyle && !old.body.surfaceStyle &&
-      old.terrain.shape.kind==='sphere' && this.terrain.shape.kind==='sphere' &&
+    // Temperate worlds (both spherical and oblate) share one unified TSL node
+    // graph parameterized by renderGroup uniforms. Reuse the compiled WebGPU
+    // pipelines across sphere↔oblate handoffs (e.g. 0001 → Earth).
+    const isOldTemperate = old && (old.body.surfaceStyle ?? 'temperate') === 'temperate';
+    const isNewTemperate = (body.surfaceStyle ?? 'temperate') === 'temperate';
+    if(old && old.ownsVisuals && old.scene===scene && body.atmosphere && old.body.atmosphere &&
+      isOldTemperate && isNewTemperate &&
+      old.body.atmosphere.height===body.atmosphere.height &&
       old.terrain.seaLevel===this.terrain.seaLevel) {
       old.setSubmerged(false);
       old.ownsVisuals=false;
       this.materials=old.materials;
       this.materials.bodyRadius.value=body.radius;
-      this.atmosphere={...old.atmosphere,shape:this.terrain.shape};
+      this.atmosphere=old.atmosphere;
       this.atmosphere.planetRadius.value=body.radius;
       this.atmosphere.atmosphereRadius.value=body.radius+atmo.height;
+      this.atmosphere.scaleHeight.value=atmo.scaleHeight;
+      this.atmosphere.rayleigh.value.set(atmo.rayleigh[0],atmo.rayleigh[1],atmo.rayleigh[2]);
+      this.atmosphere.sunIntensity.value=atmo.sunIntensity;
+      this.atmosphere.setShape(this.terrain.shape,atmo.height,true);
       this.sky=old.sky;
     } else {
+      const isTemperateAtmo = !body.surfaceStyle || body.surfaceStyle === 'temperate';
+      const hasAlienCloudAtmo = !!body.atmosphere && (
+        body.surfaceStyle === 'volcanic' || body.surfaceStyle === 'martian' || body.surfaceStyle === 'ice'
+      );
       this.atmosphere = createAtmosphereNodes({
         height: atmo.height,
         scaleHeight: atmo.scaleHeight,
         rayleigh: [atmo.rayleigh[0], atmo.rayleigh[1], atmo.rayleigh[2]],
         sunIntensity: atmo.sunIntensity,
-      }, this.terrain.shape, !body.surfaceStyle || body.surfaceStyle==='temperate');
+      }, this.terrain.shape, isTemperateAtmo || hasAlienCloudAtmo);
       this.materials = new TerrainMaterials(body.atmosphere ? this.atmosphere : undefined, body.radius, this.terrain.seaLevel, body.surfaceStyle);
       if (this.materials.ocean) scene.add(this.materials.ocean.habitat.group, this.materials.ocean.particles);
-      this.sky = createSkyMesh(this.atmosphere, body.radius, atmo.height, body.surfaceStyle === 'ice');
+      const auroraMode = body.surfaceStyle === 'ice' ? 'ice' : isTemperateAtmo && body.atmosphere ? 'polar' : 'none';
+      this.sky = createSkyMesh(this.atmosphere, body.radius, atmo.height, auroraMode);
       scene.add(this.sky);
     }
     this.atmosphere.clouds.spinAxis.value.set(...this.spinAxis);

@@ -51,6 +51,8 @@ export interface WeatherContext {
   readonly heightAboveSea: number;
   readonly sunElevationDeg: number;
   readonly enabled: boolean;
+  /** 可选大地测量天顶方向（扁球行星精确垂直）；省略时回退 normalize(cameraPos)。 */
+  readonly upDir?: Vec3;
 }
 
 interface WeatherVisual {
@@ -107,6 +109,7 @@ export class WeatherParticleLayer {
   private readonly swayU = uniform(new Vector3(0, 0, 0)).setGroup(renderGroup); // x=amp, y=time*freq
   private override: WeatherOverride = 'auto';
   private activeKind: WeatherKind = 'clear';
+  private fadeAlpha = 0;
   private windPhase = 0;
   private readonly tmpQuat = new Quaternion();
   private readonly tmpMat = new Matrix4();
@@ -161,6 +164,7 @@ export class WeatherParticleLayer {
 
   setOverride(mode: WeatherOverride): void {
     this.override = mode;
+    this.fadeAlpha = 1;
   }
 
   diagnostics() {
@@ -175,20 +179,29 @@ export class WeatherParticleLayer {
   update(cameraPos: Vec3, dt: number, ctx: WeatherContext): void {
     if (this.disposed) return;
     const resolved = this.override === 'auto' ? resolveWeatherKind(ctx) : (ctx.enabled && !ctx.submerged && ctx.altitudeAboveGround <= MAX_ALTITUDE ? this.override : 'clear');
+    const prevKind = this.activeKind;
     this.activeKind = resolved;
 
     if (resolved === 'clear') {
+      this.fadeAlpha = 0;
       this.mesh.visible = false;
       this.opacityU.value = 0;
       return;
     }
 
+    const stepDt = Math.max(0, Math.min(dt, 0.1));
+    if (resolved !== prevKind) {
+      this.fadeAlpha = this.override !== 'auto' ? 1 : 0.35;
+    } else if (this.fadeAlpha < 1) {
+      this.fadeAlpha = Math.min(1, this.fadeAlpha + stepDt * 0.9);
+    }
+
     const vis = WEATHER_VISUALS[resolved];
     this.mesh.visible = true;
-    this.windPhase += Math.max(0, Math.min(dt, 0.1));
+    this.windPhase += stepDt;
 
-    // 对齐当地行星垂直上方向（让雨竖直下落、火山余烬袅袅上升，在球面任意经纬度都严格朝天！）
-    const up = normalize(cameraPos);
+    // 对齐当地行星垂直上方向（优先使用大地测量法线，保证扁球极区/中纬严格垂落）
+    const up = ctx.upDir ? normalize(ctx.upDir) : normalize(cameraPos);
     const ref: Vec3 = Math.abs(up[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
     const right = normalize(cross(ref, up));
     const fwd = normalize(cross(up, right));
@@ -216,7 +229,7 @@ export class WeatherParticleLayer {
     const altFade = 1 - Math.max(0, Math.min(1, (ctx.altitudeAboveGround - 140) / (MAX_ALTITUDE - 140)));
     const dayScale = resolved === 'embers' ? 1.0 : 0.35 + 0.65 * Math.max(0, Math.min(1, (ctx.sunElevationDeg + 8) / 26));
     this.colorU.value.setHex(vis.color).multiplyScalar(dayScale);
-    this.opacityU.value = vis.opacity * altFade;
+    this.opacityU.value = vis.opacity * altFade * this.fadeAlpha;
     this.scaleU.value.set(vis.scale[0], vis.scale[1], vis.scale[2]);
     this.swayU.value.set(vis.swayAmp, this.windPhase * vis.swayFreq, 0);
   }
@@ -224,6 +237,7 @@ export class WeatherParticleLayer {
   reset(): void {
     this.mesh.visible = false;
     this.activeKind = 'clear';
+    this.fadeAlpha = 0;
     this.opacityU.value = 0;
   }
 

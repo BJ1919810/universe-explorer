@@ -174,10 +174,26 @@ export class LodSelector {
     this.hasTile = hasTile ?? (() => false);
   }
 
+  /** 增量淘汰最旧的缓存条目，避免超过上限时整表 .clear() 引发单帧卡顿。 */
+  private trimMap<V>(map: Map<string, V>, maxEntries: number, evictCount: number): void {
+    if (map.size <= maxEntries) return;
+    let removed = 0;
+    for (const key of map.keys()) {
+      map.delete(key);
+      if (++removed >= evictCount) break;
+    }
+  }
+
   /** 记录某瓦片的实测几何误差，供下一帧 LOD 决策使用。 */
   reportGeometricError(key: string, error: number): void {
     this.errorCache.set(key, error);
-    if (this.errorCache.size > 20_000) this.errorCache.clear();
+    this.trimMap(this.errorCache, 20_000, 2_500);
+  }
+
+  /** 动态调整屏幕空间误差细分阈值（画质档位实时生效）。 */
+  setSplitThresholdPx(thresholdPx: number): void {
+    if (!Number.isFinite(thresholdPx) || thresholdPx <= 0.1) return;
+    (this.config as { splitThresholdPx: number }).splitThresholdPx = thresholdPx;
   }
 
   /** 丢弃滞回状态（相机瞬移或场景重置时调用）。 */
@@ -318,7 +334,7 @@ export class LodSelector {
     let b = this.boundsCache.get(key);
     if (b === undefined) {
       b = tileBoundsOnSurface(tile, this.config.bodyRadius, this.terrain);
-      if (this.boundsCache.size > 20_000) this.boundsCache.clear();
+      this.trimMap(this.boundsCache, 20_000, 2_500);
       this.boundsCache.set(key, b);
     }
     return b;
@@ -368,8 +384,12 @@ export class LodSelector {
    */
   private unrepresentedDetail(cellArc: number): number {
     const lambda = cellArc * 2;
+    // Continuous power-law spectrum from fine 6 m ripples up through macro mountain relief,
+    // without discontinuous jumps at 6 m or 20 m. Capped smoothly to keep leaf budget well below 700.
     const amplitude =
-      lambda <= 6 ? 0.28 : lambda <= 20 ? 0.6 : 3 * Math.pow(0.7, Math.log2(318 / lambda));
+      lambda <= 318
+        ? Math.max(0.28, 3 * Math.pow(0.7, Math.log2(318 / Math.max(6, lambda))))
+        : Math.min(280, 3 * Math.pow(lambda / 318, 0.72));
     // 几何误差 ≈ 幅度 × 0.35（相对线性插值的偏差量级）
     return amplitude * 0.35;
   }

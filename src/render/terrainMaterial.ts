@@ -46,7 +46,7 @@ import {
 import { mulberry32 } from '../core/hash.ts';
 import { applyViewPath, directGain, filterSun } from './daylight.ts';
 import { createOcean } from './ocean.ts';
-import { woodlandColor, woodlandMap } from './woodland.ts';
+import { woodlandColor, woodlandFloorDetail, woodlandMap } from './woodland.ts';
 import type { AtmosphereNodes } from './atmosphere.ts';
 import { CLIMATE_THRESHOLDS } from '../planet/climate.ts';
 import type { SurfaceStyle } from '../universe/bodies.ts';
@@ -113,11 +113,11 @@ export const biomeAlbedo = (seaLevel = 0) => {
     forest,
     smoothstep(float(T.steppeMoisture), float(T.steppeMoisture + 0.12), moist),
   );
-  // 寒冷区：苔原 → 寒温带
+  // 寒冷区：苔原 → 寒温带（按湿度阈值混合，避免误用温度阈值）
   const cold = mix(
     color(BIOME_COLORS.tundra),
     color(BIOME_COLORS.boreal),
-    smoothstep(float(T.tundraTemperature - 0.06), float(T.tundraTemperature + 0.04), moist),
+    smoothstep(float(T.steppeMoisture - 0.10), float(T.steppeMoisture + 0.08), moist),
   );
   let base = mix(
     vegetated,
@@ -125,10 +125,10 @@ export const biomeAlbedo = (seaLevel = 0) => {
     float(1).sub(smoothstep(float(T.tundraTemperature - 0.06), float(T.tundraTemperature + 0.04), temp)),
   );
 
-  // 海拔修正：裸岩带与雪线覆盖植被色
-  const rocky = smoothstep(float(2600), float(3600), elev);
+  // 海拔修正：裸岩带与雪线覆盖植被色（引用 CLIMATE_THRESHOLDS 单一来源）
+  const rocky = smoothstep(float(T.alpineAltitude - 800), float(T.alpineAltitude + 200), elev);
   base = mix(base, color(BIOME_COLORS.rock), rocky);
-  const snowy = smoothstep(float(4600), float(5400), elev);
+  const snowy = smoothstep(float(T.snowAltitude - 400), float(T.snowAltitude + 400), elev);
   base = mix(base, color(BIOME_COLORS.snow), snowy);
   // 极冷区覆雪：阈值与 climate.ts 的分类一致（temp < snowTemperature 即为冰雪），
   // 否则会出现「HUD 显示冰雪、画面却是绿色」的不一致。
@@ -248,6 +248,11 @@ export class TerrainMaterials {
     return this.mode;
   }
 
+  /** 标准非试点着色材质（供 WebGPU 巡航途中异步预热，避免离开试点星球抵达新星球时冷编译）。 */
+  get standardShaded(): Material {
+    return this.shaded;
+  }
+
   /** 按调试模式与 LOD 层级取材质。 */
   forLevel(level: number): Material {
     if (this.mode === 'normals') return this.normals;
@@ -346,8 +351,10 @@ export class TerrainMaterials {
       // 岩石的**独立语言**：不只是幅度更大，而是多一层「裂隙压暗」——
       // 用 1−|baked| 在噪声过零处形成细暗线，模拟破碎岩面的缝隙。
       // 草地/沙地不做这一层，这是它们与岩石在近景可区分的关键。
-      const crevice = float(1).sub(abs(baked)).mul(bRock);
-      return float(1).add(baked.mul(bAmp)).sub(crevice.mul(0.20));
+      // Zero-mean crevice shading so coarse LOD tiles (baked = 0) never jump 20% darker.
+      const creviceFade = smoothstep(0.005, 0.06, abs(baked));
+      const crevice = float(1).sub(abs(baked)).mul(bRock).mul(creviceFade);
+      return float(1).add(baked.mul(bAmp)).sub(crevice.mul(0.18));
     }
     const pattern =
       mode === 'coarse'
@@ -567,44 +574,102 @@ export class TerrainMaterials {
     }
     if (atmosphere !== undefined) {
       const d = normalize(positionWorld);
-      const altitude = length(atmosphere.cameraPlanetPos).sub(atmosphere.planetRadius);
-      // 高空深海海底被上方海面完全遮蔽：跳过海底重复云层光追，避免深海像素跑两遍云体积积分（降耗近半且消除重影）
+      const shape = atmosphere.shape;
+      const altitude = shape?.kind === 'oblate'
+        ? length(atmosphere.cameraPlanetPos.mul(vec3(1, shape.a / shape.b, 1))).sub(atmosphere.planetRadius)
+        : length(atmosphere.cameraPlanetPos).sub(atmosphere.planetRadius);
+      // 高空深海海底被上方海面完全遮蔽：平滑过渡跳过海底重复云层光追
       const skipDeepSeaClouds =
         this.style === 'temperate'
-          ? altitude.greaterThan(4000).and(attribute('elevation', 'float').lessThan(float(this.seaLevel - 35))).select(float(1), float(0))
+          ? smoothstep(3500, 4800, altitude).mul(float(1).sub(smoothstep(float(this.seaLevel - 60), float(this.seaLevel - 15), attribute('elevation', 'float'))))
           : undefined;
       const air=atmosphere.transport(d,length(positionWorld),this.atmosphereStrength,true,skipDeepSeaClouds);
       // The hemispheric fill is intentionally playable at ground level. At
       // orbital distances attenuate it per fragment on the dark hemisphere.
       const up=normalize(positionWorld.add(atmosphere.cameraPlanetPos));
       const mu=dot(up,atmosphere.sunDirection);
-      const orbit=smoothstep(30000,190000,altitude);
+      const orbit=smoothstep(18000,95000,altitude);
       const fill=mix(float(1),smoothstep(-0.28,0.42,mu).mul(0.89).add(0.11),orbit.mul(this.atmosphereStrength));
       if (this.style === 'temperate') {
-        // 近地温带动漫唯美提纯（轨道自动平滑归零恢复真实物理地球卫星色；试点区密度层保持原样不破判据）
-        if (density === null) {
-          const nearAnime = float(1).sub(smoothstep(10_000, 65_000, altitude));
-          const elev = attribute('elevation', 'float').sub(this.seaLevel);
-          const lum = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
-          // 适度提纯色彩饱和度（+24%）并让浅海砂底在低空呈现通透暖白金沙底，衬出碧绿翡翠海水
-          const vibrant = mix(vec3(lum, lum, lum), albedo, float(1.24));
-          const shallowSandMask = float(1).sub(smoothstep(float(-14), float(-0.2), elev))
-            .mul(smoothstep(float(-28), float(-6), elev));
-          const animeCol = mix(vibrant.mul(vec3(0.98, 1.06, 0.96)), color(0xd2c494), shallowSandMask.mul(0.65));
-          albedo = mix(albedo, animeCol, nearAnime);
+        // 近地温带动漫唯美提纯（轨道自动平滑归零恢复真实物理色；仅在 ECO-01B 试点 54-86 m 半径内保持原样不破判据）
+        const nearAnime = float(1).sub(smoothstep(10_000, 65_000, altitude));
+        const animeWeight = density === null
+          ? nearAnime
+          : (() => {
+              const pUv = density.uvNodes(up);
+              const pilotMask = float(1).sub(smoothstep(density.maskStart, density.radius, length(vec2(pUv.u, pUv.v))));
+              return nearAnime.mul(float(1).sub(pilotMask));
+            })();
+        const elev = attribute('elevation', 'float').sub(this.seaLevel);
+        const lum = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
+        // 适度提纯色彩饱和度（+24%）并让浅海砂底在低空呈现通透暖白金沙底，衬出碧绿翡翠海水
+        const vibrant = mix(vec3(lum, lum, lum), albedo, float(1.24));
+        const shallowSandMask = float(1).sub(smoothstep(float(-14), float(-0.2), elev))
+          .mul(smoothstep(float(-28), float(-6), elev));
+        let animeCol = mix(vibrant.mul(vec3(0.98, 1.06, 0.96)), color(0xd2c494), shallowSandMask.mul(0.65));
+
+        // ── 林缘地表层次（仅近景陆地 + 试点外生效，零影响 V01/Beach/V10/V12/ECO-01B） ──
+        if (this.woodland) {
+          const dist = length(positionWorld);
+          const nearFloor = float(1).sub(smoothstep(260, 1250, dist));
+          const aboveSeaFloor = smoothstep(float(1.8), float(7.5), elev);
+          const floorWeight = animeWeight.mul(nearFloor).mul(aboveSeaFloor);
+          const worldPt = normalize(positionWorld.add(this.cameraFixed)).mul(this.bodyRadius);
+          const wf = woodlandFloorDetail(
+            this.woodland,
+            worldPt,
+            elev,
+            attribute('temperature', 'float'),
+            attribute('moisture', 'float'),
+            attribute('slope', 'float'),
+          );
+          const suitFloor = wf.suitability.mul(floorWeight);
+          const mp = positionWorld.add(this.cameraMod);
+          const patchCoarse = texture3D(this.microTex, mp.div(19.2), 0).xyz.sub(0.5);
+          const patchMid = texture3D(this.microTex, mp.div(4.8), 0).xyz.sub(0.5);
+          const patchFine = texture3D(this.microTex, mp.div(2.4), 0).xyz.sub(0.5);
+          const microGrain = clamp(float(1).add(patchMid.x.mul(0.28)).add(patchFine.y.mul(0.22)), 0.78, 1.24);
+
+          // 1) 阳光林窗/草甸暖意起伏，打破均匀绿地毯
+          const meadowTone = mix(
+            animeCol.mul(vec3(0.92, 1.01, 0.90)),
+            animeCol.mul(vec3(1.12, 1.07, 0.80)),
+            clamp(patchCoarse.y.mul(0.9).add(0.45).add(wf.glade.mul(0.38)), 0, 1),
+          );
+          animeCol = mix(animeCol, meadowTone, suitFloor.mul(float(1).sub(wf.canopy)).mul(0.75));
+
+          // 2) 林冠下的冷翠荫影（踏入树林即有清晰的明暗与冷暖对比）
+          const canopyShade = animeCol.mul(vec3(0.68, 0.78, 0.66));
+          animeCol = mix(animeCol, canopyShade, suitFloor.mul(wf.canopy).mul(0.62));
+
+          // 3) 暖琥珀松针落叶腐殖层（高频碎屑明暗变化）
+          const litterCol = color(0x745030).mul(microGrain);
+          const litterMask = suitFloor.mul(wf.litter).mul(0.78);
+          animeCol = mix(animeCol, litterCol, litterMask);
+
+          // 4) 林缘根系裸土与微陡土坡
+          const bankSlope = smoothstep(float(0.18), float(0.44), attribute('slope', 'float'));
+          const soilMask = clamp(wf.soil.add(bankSlope.mul(0.45)), 0, 1).mul(suitFloor).mul(0.66);
+          const soilCol = color(0x886c4e).mul(microGrain);
+          animeCol = mix(animeCol, soilCol, soilMask);
+
+          // 5) 土壤与落叶区加强微观起伏法线，让低角度晨夕日光（V04/V09）扫出肌理
+          const tactileMask = clamp(litterMask.add(soilMask), 0, 1);
+          const extraBump = patchMid.mul(0.55).add(patchFine.mul(0.9)).mul(tactileMask.mul(0.18)).mul(micro.fade);
+          m.normalNode = transformNormalToView(normalize(micro.world.add(extraBump)));
+          m.roughnessNode = mix(
+            mix(float(0.87), float(0.78), suitFloor.mul(wf.canopy).mul(0.55)),
+            float(0.95),
+            tactileMask,
+          );
         }
+
+        albedo = mix(albedo, animeCol, animeWeight);
         const beam=directGain(mu,atmosphere.rayleigh.mul(atmosphere.scaleHeight));
         filterSun(m,mix(vec3(1),beam,this.atmosphereStrength).mul(air.sunVisibility));
-        // Modulate the existing climate colours at continental scales.
-        // Use a 3D field on the sphere so there is no lat/lon seam.
-        const climate = texture3D(this.microTex, up.mul(2.4), 0).xyz.sub(0.5);
-        const basin = texture3D(this.microTex, up.mul(0.625).add(climate.mul(0.035)), 0).xyz.sub(0.5);
-        const detail = texture3D(this.microTex, up.mul(9.6).add(climate.mul(0.048)), 0).xyz.sub(0.5);
-        const forest = smoothstep(-0.34, 0.32, basin.x.add(climate.g.mul(0.64)).add(detail.z.mul(0.38)));
-        const terrainTone = mix(vec3(0.38, 0.67, 0.82), vec3(0.91, 1.08, 0.88), forest);
-        const landTone = mix(terrainTone, vec3(0.82, 0.93, 0.98), smoothstep(0.36, 0.72, albedo.b));
-        const shade = mix(vec3(1), landTone, orbit);
-        m.colorNode = albedo.mul(fill).mul(shade);
+        // Removed uncorrelated orbital microTex forest/landTone modulation so continents
+        // derive solely from ClimateField + woodlandMap + real terrain elevation at all altitudes.
+        m.colorNode = albedo.mul(fill);
         applyViewPath(m,air.transmission,air.radiance);
       } else if (this.style === 'volcanic') {
         // 宏观板块大裂谷 + 近中景局部活跃裂隙带：保留 80%+ 深邃暗黑玄武岩焦壳，

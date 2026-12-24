@@ -27,7 +27,7 @@ import {
   Vector3,
 } from 'three/webgpu';
 import { addScaled, cross, distance, length, normalize, type Vec3 } from '../../../core/vec3.ts';
-import { type BodyShape, surfacePoint } from '../../../planet/shape.ts';
+import { type BodyShape, surfaceCoordinates, surfacePoint } from '../../../planet/shape.ts';
 import { AssetStore, type AssetHandle, type AssetStoreStats } from '../assetStore.ts';
 import { GlbLoader, type GlbBatch, type LoadedGlb } from '../glbAsset.ts';
 import { visitWorldGridCells, worldCellDir, worldCellHash } from '../worldGrid.ts';
@@ -41,6 +41,8 @@ export interface AlienWorldGround {
   readonly heightAt: (dir: Vec3) => number;
   /** 当前脚下地形瓦片键：粗网格细化为高精度网格时触发重贴地。 */
   readonly groundKey?: string | null;
+  /** 可选：TileManager 可见瓦片修订号，远景瓦片细化后平滑重贴地。 */
+  readonly tileRevision?: number;
   readonly speed?: number;
   readonly densityScale?: number;
   /** 是否允许生成异星植物与远景低模植被代理（默认 true；设 false 仅保留岩簇与陨石坑）。 */
@@ -230,10 +232,14 @@ function createAlienFloraProxyGeometry(): BufferGeometry {
   return g;
 }
 
+export interface AlienWorldOptions {
+  readonly onMaterial?: (material: MeshStandardNodeMaterial) => void;
+}
+
 export class AlienWorldLayer {
   readonly root = new Group();
   private readonly store: AssetStore<LoadedGlb>;
-  private readonly loader = new GlbLoader();
+  private readonly loader: GlbLoader;
   private readonly layers = new Map<string, BatchLayer>();
   private readonly loading = new Set<string>();
   private readonly floraProxyGeo: BufferGeometry;
@@ -250,22 +256,29 @@ export class AlienWorldLayer {
   private anchorDir: Vec3 | null = null;
   private anchorPos: Vec3 | null = null;
   private anchorGroundKey: string | null | undefined = undefined;
+  private anchorTileRev: number | undefined = undefined;
   private anchorAllowFlora: boolean | undefined = undefined;
+  private anchorDensityScale: number | undefined = undefined;
   private activeStyle: AlienSurfaceStyle | null = null;
   private placements: AlienPlacement[] = [];
   private generation = 0;
   private disposed = false;
   private readonly loadErrors: string[] = [];
 
-  constructor(private readonly scene: { add(o: Group): void; remove(o: Group): void }) {
+  constructor(
+    private readonly scene: { add(o: Group): void; remove(o: Group): void },
+    options: AlienWorldOptions = {},
+  ) {
     this.root.name = 'wild02-alien-world';
     this.root.visible = false;
     this.scene.add(this.root);
 
+    this.loader = new GlbLoader(options.onMaterial ? { onMaterial: options.onMaterial } : {});
     this.floraProxyGeo = createAlienFloraProxyGeometry();
     this.floraProxyMat = new MeshStandardNodeMaterial();
     this.floraProxyMat.vertexColors = true;
     this.floraProxyMat.roughness = 0.88;
+    options.onMaterial?.(this.floraProxyMat);
     this.floraProxyMesh = new InstancedMesh(this.floraProxyGeo, this.floraProxyMat, MAX_FLORA_PROXY);
     this.floraProxyMesh.count = 0;
     this.floraProxyMesh.visible = false;
@@ -282,7 +295,7 @@ export class AlienWorldLayer {
       },
       dispose: (_key, resource) => resource.dispose(),
       measure: (resource) => resource.gpuBytes,
-      maxIdle: 0,
+      maxIdle: 24,
     });
   }
 
@@ -294,17 +307,22 @@ export class AlienWorldLayer {
       return;
     }
 
-    const camDir = normalize(cameraPos);
+    const camDir = surfaceCoordinates(ground.shape, cameraPos).dir;
     const camPosOnSurface = surfacePoint(ground.shape, camDir, ground.heightAt(camDir));
-    const groundRefined = ground.groundKey !== undefined && ground.groundKey !== this.anchorGroundKey;
+    const groundRefined =
+      (ground.groundKey !== undefined && ground.groundKey !== this.anchorGroundKey) ||
+      (ground.tileRevision !== undefined && ground.tileRevision !== this.anchorTileRev);
     const allowFlora = ground.allowFlora !== false;
     const allowFloraChanged = this.anchorAllowFlora !== undefined && allowFlora !== this.anchorAllowFlora;
+    const densityScale = ground.densityScale ?? 1;
+    const densityChanged = this.anchorDensityScale !== undefined && Math.abs(densityScale - this.anchorDensityScale) > 0.05;
     const distFromAnchor = this.anchorPos === null ? Infinity : distance(camPosOnSurface, this.anchorPos);
     const needRebuild =
       this.anchorDir === null ||
       this.anchorPos === null ||
       this.activeStyle !== ground.style ||
       allowFloraChanged ||
+      densityChanged ||
       (speed <= FAST_PAUSE_SPEED && (groundRefined || distFromAnchor > RECENTER_DIST));
 
     if (needRebuild) {
@@ -313,7 +331,9 @@ export class AlienWorldLayer {
       this.floraProxyMat.color.setHex(STYLE_POOLS[ground.style].proxyTint);
       this.anchorPos = camPosOnSurface;
       this.anchorGroundKey = ground.groundKey;
+      this.anchorTileRev = ground.tileRevision;
       this.anchorAllowFlora = allowFlora;
+      this.anchorDensityScale = densityScale;
       this.rebuildPlacements(camDir, camPosOnSurface, ground);
     }
 
@@ -360,8 +380,7 @@ export class AlienWorldLayer {
       const rec = GEO_FLORA_BY_KEY.get(key);
       const rawRadius = Math.max(20, rec?.radius ?? 80);
       const targetRadius = 38 + worldCellHash(face, ix, iy, 41) * 22;
-      // 仅阻挡直接刷在相机脚心内部的情况，走近宏观地标绝不中途删除
-      if (dist < Math.max(20, targetRadius * 0.65)) return;
+      if (dist < 2.5) return;
 
       const fade = horizonFade(dist, MACRO_GEO_FADE_START, MACRO_GEO_RADIUS);
       if (fade <= 0.02) return;
@@ -411,7 +430,7 @@ export class AlienWorldLayer {
       const rec = GEO_FLORA_BY_KEY.get(key);
       const rawRadius = Math.max(10, rec?.radius ?? 22);
       const targetRadius = 10 + worldCellHash(face, ix, iy, 107) * 8;
-      if (dist < Math.max(9, targetRadius * 0.72)) return;
+      if (dist < 2.5) return;
 
       const fade = horizonFade(dist, MESO_GEO_FADE_START, MESO_GEO_RADIUS);
       if (fade <= 0.02) return;
@@ -452,7 +471,7 @@ export class AlienWorldLayer {
         const h = ground.heightAt(dir);
         const worldPos = surfacePoint(ground.shape, dir, h);
         const dist = distance(worldPos, origin);
-        if (dist > FLORA_PROXY_RADIUS || dist < 4.5) return;
+        if (dist > FLORA_PROXY_RADIUS || dist < 2.5) return;
 
         const id = pool.flora[Math.floor(worldCellHash(face, ix, iy, 67) * pool.flora.length)]!;
         const cellId = `F:${face}:${ix}:${iy}`;
@@ -691,6 +710,7 @@ export class AlienWorldLayer {
     this.anchorPos = null;
     this.anchorGroundKey = undefined;
     this.anchorAllowFlora = undefined;
+    this.anchorDensityScale = undefined;
     this.activeStyle = null;
     this.root.visible = false;
   }

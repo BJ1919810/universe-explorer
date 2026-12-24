@@ -2,7 +2,14 @@ import { type Vec3, distance } from '../core/vec3.ts';
 import { atlasCells, density, galacticPosition, HOME_X, nearby } from '../universe/galaxy.ts';
 import { GROUP, MILKY_WAY, galaxyAt, inDisk, type Galaxy } from '../universe/group.ts';
 import { type StarAddress, type StellarNeighborhood, fromAtlas, starAt } from '../universe/sector.ts';
+import { bodyLabel } from '../universe/companions.ts';
+import { resolveRingSpecForBody } from '../render/planetaryRings.ts';
 import { isClusterStar } from '../universe/clusterStars.ts';
+import {
+  searchScenicDestinations,
+  type ScenicCandidate,
+  type ScenicFilterMode,
+} from '../universe/scenicFinder.ts';
 import { ClusterMap } from './clusterMap.ts';
 
 const get=(id:string)=>document.getElementById(id)!;
@@ -26,6 +33,8 @@ export class GalaxyMap {
   private readonly region:StellarNeighborhood;
   private readonly position:()=>Vec3;
   private selected:StarAddress;
+  private selectedBodyId='';
+  private lastBodiesStarId='';
   private center:Vec3=[0,0,0];
   private zoom=0;
   private disk=MILKY_WAY;
@@ -38,10 +47,30 @@ export class GalaxyMap {
   private readonly clusterMap:ClusterMap;
   get isOpen(){return this.panel.open||this.clusterMap.isOpen;}
 
-  constructor(region:StellarNeighborhood,select:(id:string)=>void,position:()=>Vec3){
+  private readonly getVisitedStarIds?: () => ReadonlySet<string>;
+  private readonly getBookmarkedStarIds?: () => ReadonlySet<string>;
+  private readonly getSimTime?: () => number;
+  private scenicAbort: AbortController | null = null;
+  private activeScenicMode: ScenicFilterMode | null = null;
+  private selectedScenicBodyId = '';
+
+  constructor(
+    region:StellarNeighborhood,
+    select:(id:string)=>boolean,
+    position:()=>Vec3,
+    extras?: {
+      readonly getVisitedStarIds?: () => ReadonlySet<string>;
+      readonly getBookmarkedStarIds?: () => ReadonlySet<string>;
+      readonly getSimTime?: () => number;
+    },
+  ){
     this.region=region;
     this.position=position;
+    this.getVisitedStarIds=extras?.getVisitedStarIds;
+    this.getBookmarkedStarIds=extras?.getBookmarkedStarIds;
+    this.getSimTime=extras?.getSimTime;
     this.selected=region.goal;
+    this.selectedBodyId=region.defaultTargetFor(this.selected.id);
     this.clusterMap=new ClusterMap(region,select,position,()=>this.openLegacy());
     for(const g of GROUP)this.catalogs.set(g,[]);
     for(const star of region.atlas)this.catalogs.get(galaxyAt(galacticPosition(star))!)?.push(star);
@@ -49,8 +78,18 @@ export class GalaxyMap {
     const {signal}=this.events;
     const button=(name:string,action:()=>void)=>get(name).addEventListener('click',action,{signal});
     button('galaxy-toggle',()=>{this.toggle.blur();this.key('KeyK');});
-    button('atlas-close',()=>this.panel.close());
-    button('atlas-select',()=>{select(this.selected.id+':b');this.panel.close();});
+    button('atlas-close',()=>{this.abortScenic();this.panel.close();});
+    button('atlas-select',()=>{
+      const targetId=this.selectedBodyId || this.region.defaultTargetFor(this.selected.id);
+      const ok=select(targetId);
+      const msg=document.getElementById('atlas-status');
+      if(ok){
+        if(msg) msg.textContent='';
+        this.panel.close();
+      } else if(msg) {
+        msg.textContent='无法解析目标天体：'+targetId+'（原航向保持不变）';
+      }
+    });
     button('atlas-group',()=>this.overview());
     button('atlas-cluster',()=>{this.panel.close();this.clusterMap.open();});
     button('atlas-reset',()=>this.enter(this.disk));
@@ -60,6 +99,8 @@ export class GalaxyMap {
     const chooser=get('atlas-disk') as HTMLSelectElement;
     chooser.replaceChildren(...GROUP.map((g,i)=>new Option(g.name,String(i))));
     chooser.addEventListener('change',()=>{this.enter(GROUP[chooser.selectedIndex]!);chooser.blur();},{signal});
+    get('atlas-in').title = '快捷键 = / 滚轮上';
+    get('atlas-out').title = '快捷键 - / 滚轮下';
     button('atlas-in',()=>this.zoomBy(1,galacticPosition(this.selected)));
     button('atlas-out',()=>this.zoomBy(-1,this.center));
     const pick=(name:string,score:(p:Vec3)=>number)=>{
@@ -96,6 +137,16 @@ export class GalaxyMap {
       if(e.key==='Escape'){e.preventDefault();address.blur();}
     },{signal});
     button('atlas-lookup',lookup);
+    const scenicButtons: Array<[string, ScenicFilterMode]> = [
+      ['atlas-find-rings', 'ringed-horizon'],
+      ['atlas-find-moons', 'double-moon'],
+      ['atlas-find-alien', 'alien-worlds'],
+    ];
+    for (const [btnId, mode] of scenicButtons) {
+      const btn = document.getElementById(btnId);
+      if (btn) btn.addEventListener('click', () => this.runScenicSearch(mode), { signal });
+    }
+    this.panel.addEventListener('close', () => this.abortScenic(), { signal });
     this.resize.observe(this.canvas);
     const c=this.canvas;
     let down:Vec3|null=null;
@@ -172,6 +223,10 @@ export class GalaxyMap {
   private openLegacy(){
     if(document.pointerLockElement)document.exitPointerLock();
     this.selected=isClusterStar(this.region.goal)?starAt([0,0,0],this.region.seed):this.region.goal;
+    this.selectedBodyId=this.region.destination.id;
+    this.lastBodiesStarId='';
+    const msg=document.getElementById('atlas-status');
+    if(msg) msg.textContent='';
     const target=galaxyAt(galacticPosition(this.selected));
     this.disk=target??galaxyAt(this.observer())??MILKY_WAY;
     this.panel.showModal();
@@ -285,6 +340,30 @@ export class GalaxyMap {
       ctx.beginPath();ctx.arc(x,y,3,0,2*Math.PI);ctx.fill();
     };
     mark(sx,sy,7,'#69f1d1');mark(tx,ty,13,'#ffd495');
+    // 探索足迹与手账图钉叠加（仅视觉渲染，零投影偏移）
+    const visitedIds = this.getVisitedStarIds?.();
+    const bookmarkedIds = this.getBookmarkedStarIds?.();
+    if ((visitedIds && visitedIds.size > 0) || (bookmarkedIds && bookmarkedIds.size > 0)) {
+      for (const { x, y, star: ptStar } of this.points) {
+        if (visitedIds?.has(ptStar.id)) {
+          ctx.strokeStyle = 'rgba(126, 232, 181, 0.72)';
+          ctx.lineWidth = 1.4;
+          ctx.beginPath();
+          ctx.arc(x, y, 6.5, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        if (bookmarkedIds?.has(ptStar.id)) {
+          ctx.fillStyle = '#ffd485';
+          ctx.beginPath();
+          ctx.moveTo(x, y - 6);
+          ctx.lineTo(x + 4.5, y);
+          ctx.lineTo(x, y + 6);
+          ctx.lineTo(x - 4.5, y);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+    }
     if(tx>=0&&tx<=w&&ty>=0&&ty<=h)this.points.push({x:tx,y:ty,star:this.selected});
     const star=this.selected;
     const name=star.cell.join(' · ');
@@ -310,14 +389,200 @@ export class GalaxyMap {
     get('galaxy-level').textContent=(group?'星系群 · 点击星系进入':this.disk.name+'　L'+this.zoom+'　'+(this.zoom<2?'星盘投影':this.zoom<10?'区域抽样':'邻域星表'))+'　'+number(this.points.length)+' 个星标';
     const host=galaxyAt(target);
     const [dx,dy,dz]=inDisk(host??MILKY_WAY,target);
-    get('atlas-star').textContent=(host?.name??'旧地址')+'　'+name;
-    get('atlas-detail').textContent='航程　'+number(distance(view,target))+' ly\n色温　'+star.kelvin+
+    const starLabel=this.region.starDisplayName(star);
+    const starK=this.region.starKelvin(star);
+    get('atlas-star').textContent=(host?.name??'旧地址')+'　'+starLabel;
+    get('atlas-detail').textContent='航程　'+number(distance(view,target))+' ly\n色温　'+starK+
       ' K'+(host?'\n距星系中心轴　'+number(Math.hypot(dx,dz))+' ly\n盘面高度　'+number(dy)+' ly':'');
-    get('atlas-select').dataset.id=star.id+':b';
+    this.renderBodies(star);
     get('atlas-address').title='当前种子 '+this.region.seed+' · 输入旧版星区坐标';
   }
 
+  private renderBodies(star: StarAddress): void {
+    const bodies=this.region.bodiesForStar(star.id);
+    if(this.lastBodiesStarId!==star.id){
+      this.lastBodiesStarId=star.id;
+      const defaultId=this.region.defaultTargetFor(star.id);
+      if(!bodies.some(b=>b.id===this.selectedBodyId)){
+        this.selectedBodyId=bodies.some(b=>b.id===defaultId)?defaultId:(bodies[0]?.id??defaultId);
+      }
+    }
+    const selectBtn=get('atlas-select') as HTMLButtonElement;
+    selectBtn.dataset.id=this.selectedBodyId;
+    const host=bodies[0];
+    const picked=bodies.find(b=>b.id===this.selectedBodyId);
+    const shortOf=(b: { name: string; kind: string })=>{
+      if(b.kind==='star') return b.name;
+      if(host && b.name.startsWith(host.name+' ')) return b.name.slice(host.name.length).trim();
+      return b.name;
+    };
+    selectBtn.textContent=picked?'设置航向 · '+shortOf(picked)+'  ↵':'设置航向　↵';
+
+    const highlightEl=document.getElementById('atlas-highlight');
+    if(highlightEl){
+      const ringedGas=bodies.filter(b=>b.kind==='gasgiant' && resolveRingSpecForBody(b)!==null);
+      const iceMoonsOfRinged=bodies.filter(b=>b.surfaceStyle==='ice' && b.parentId && ringedGas.some(g=>g.id===b.parentId));
+      const gasCount=bodies.filter(b=>b.kind==='gasgiant').length;
+      const moonCount=bodies.filter(b=>!!b.parentId).length;
+      const hasVolcanic=bodies.some(b=>b.surfaceStyle==='volcanic');
+      let summary='常规恒星系 · 可按需直选轨道天体';
+      if(star.id.endsWith(':1,0,0') && bodies.some(b=>b.id==='sol:earth')) summary='太阳系 · 真实近似星历与土星环系';
+      else if(star.id.endsWith(':0,0,0') && bodies.some(b=>b.id==='ue:body:procedural-planet-0001')) summary='宜居母星系 · 出生行星与生态试点所在';
+      else if(iceMoonsOfRinged.length>0) summary=`${iceMoonsOfRinged.length} 颗冰卫星绕行带环巨行星 · 可着陆观环`;
+      else if(ringedGas.length>0) summary=`含带环气态巨行星 · 共 ${moonCount} 颗卫星可探索`;
+      else if(gasCount>0 && moonCount>0) summary=`含气态巨行星与 ${moonCount} 颗卫星`;
+      else if(hasVolcanic) summary='含火山岩质行星 · 适合低空地热观景';
+      highlightEl.textContent=summary;
+    }
+
+    const hostList=document.getElementById('atlas-bodies');
+    if(!hostList) return;
+    const ordered=bodies.filter(b=>!b.parentId).flatMap(p=>[p,...bodies.filter(m=>m.parentId===p.id)]);
+    hostList.replaceChildren(...ordered.map(body=>{
+      const btn=document.createElement('button');
+      btn.type='button';
+      btn.className='atlas-body-btn'+(body.parentId?' is-moon':'')+(body.id===this.selectedBodyId?' is-selected':'');
+      btn.dataset.bodyId=body.id;
+      btn.setAttribute('aria-selected',String(body.id===this.selectedBodyId));
+      const left=document.createElement('span');
+      left.className='atlas-body-name';
+      left.textContent=shortOf(body)+' · '+bodyLabel(body);
+      const right=document.createElement('span');
+      right.className='atlas-body-tags';
+      if(resolveRingSpecForBody(body)!==null){
+        const tag=document.createElement('em');
+        tag.className='atlas-tag ring';
+        tag.textContent='星环';
+        right.append(tag);
+      }
+      if(body.landable){
+        const tag=document.createElement('em');
+        tag.className='atlas-tag land';
+        tag.textContent='可着陆';
+        right.append(tag);
+      }
+      btn.append(left,right);
+      btn.addEventListener('click',()=>{
+        this.selectedBodyId=body.id;
+        this.renderBodies(star);
+      });
+      return btn;
+    }));
+  }
+
+  private abortScenic(): void {
+    if (this.scenicAbort) {
+      this.scenicAbort.abort();
+      this.scenicAbort = null;
+    }
+  }
+
+  private runScenicSearch(mode: ScenicFilterMode): void {
+    const resultsHost = document.getElementById('atlas-scenic-results');
+    const statusEl = document.getElementById('atlas-scenic-status');
+    this.abortScenic();
+
+    if (this.activeScenicMode === mode && resultsHost && !resultsHost.hidden) {
+      this.activeScenicMode = null;
+      this.selectedScenicBodyId = '';
+      resultsHost.hidden = true;
+      resultsHost.replaceChildren();
+      if (statusEl) statusEl.textContent = '';
+      this.syncScenicModeButtons();
+      return;
+    }
+
+    this.activeScenicMode = mode;
+    this.syncScenicModeButtons();
+    const controller = new AbortController();
+    this.scenicAbort = controller;
+
+    const obs = this.observer();
+    const originCell: Vec3 = !isClusterStar(this.region.current)
+      ? [this.region.current.cell[0], this.region.current.cell[1], this.region.current.cell[2]]
+      : [Math.floor((obs[0] - HOME_X) / 4), Math.floor(obs[1] / 4), Math.floor(obs[2] / 4)];
+    const result = searchScenicDestinations(this.region, {
+      mode,
+      observerGalacticPos: obs,
+      originCell,
+      simTime: this.getSimTime?.() ?? 0,
+      signal: controller.signal,
+    });
+    if (controller.signal.aborted) return;
+    if (this.scenicAbort === controller) this.scenicAbort = null;
+
+    if (!resultsHost || !statusEl) return;
+    if (result.candidates.length === 0) {
+      resultsHost.hidden = true;
+      resultsHost.replaceChildren();
+      statusEl.textContent = '周边暂未命中符合条件的观景地（可缩放至银河盘面或稍后再试）';
+      return;
+    }
+
+    const modeLabel = mode === 'ringed-horizon' ? '冰面看环' : mode === 'double-moon' ? '多卫星' : '异星地貌';
+    statusEl.textContent = `${modeLabel} · 扫描 ${result.scannedStars} 星，命中 ${result.candidates.length} 处（${result.elapsedMs.toFixed(1)} ms）`;
+    resultsHost.hidden = false;
+    resultsHost.replaceChildren(...result.candidates.map((cand, idx) => this.buildScenicButton(cand, idx)));
+  }
+
+  private buildScenicButton(cand: ScenicCandidate, index: number): HTMLButtonElement {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'atlas-scenic-btn' + (cand.bodyId === this.selectedScenicBodyId ? ' is-selected' : '');
+    btn.dataset.scenicIndex = String(index);
+    btn.dataset.bodyId = cand.bodyId;
+
+    const top = document.createElement('div');
+    top.className = 'atlas-scenic-top';
+    const name = document.createElement('span');
+    name.textContent = `${cand.starLabel} · ${cand.bodyShortName}`;
+    const dist = document.createElement('span');
+    dist.className = 'atlas-scenic-dist';
+    dist.textContent = `${number(cand.distanceLy)} ly`;
+    top.append(name, dist);
+
+    const meta = document.createElement('div');
+    meta.className = 'atlas-scenic-meta';
+    const sum = document.createElement('span');
+    sum.textContent = cand.summary;
+    const pill = document.createElement('em');
+    pill.className = `atlas-scenic-pill is-${cand.visibility}`;
+    pill.textContent = cand.visibilityLabel;
+    meta.append(sum, pill);
+
+    btn.append(top, meta);
+    btn.addEventListener('click', () => {
+      this.selectedScenicBodyId = cand.bodyId;
+      this.selected = cand.star;
+      this.selectedBodyId = cand.bodyId;
+      this.lastBodiesStarId = cand.star.id;
+      this.center = galacticPosition(cand.star);
+      this.zoom = 10;
+      this.disk = galaxyAt(this.center) ?? this.disk;
+      const resultsHost = document.getElementById('atlas-scenic-results');
+      if (resultsHost) {
+        for (const el of resultsHost.querySelectorAll('.atlas-scenic-btn')) {
+          el.classList.toggle('is-selected', (el as HTMLElement).dataset.bodyId === cand.bodyId);
+        }
+      }
+      this.draw();
+    });
+    return btn;
+  }
+
+  private syncScenicModeButtons(): void {
+    const ids: Array<[string, ScenicFilterMode]> = [
+      ['atlas-find-rings', 'ringed-horizon'],
+      ['atlas-find-moons', 'double-moon'],
+      ['atlas-find-alien', 'alien-worlds'],
+    ];
+    for (const [id, mode] of ids) {
+      document.getElementById(id)?.classList.toggle('is-active', this.activeScenicMode === mode);
+    }
+  }
+
   dispose(){
+    this.abortScenic();
     this.clusterMap.dispose();this.events.abort();this.resize.disconnect();this.panel.close();this.toggle.hidden=true;
   }
 }

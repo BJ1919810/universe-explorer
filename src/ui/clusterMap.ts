@@ -31,7 +31,7 @@ export class ClusterMap {
   private detail:LoadedGalaxyDetail|undefined;
   private busy=false;
   private status='';
-  constructor(private readonly region:StellarNeighborhood,private readonly select:(id:string)=>void,
+  constructor(private readonly region:StellarNeighborhood,private readonly select:(id:string)=>boolean,
     private readonly position:()=>Vec3,private readonly legacy:()=>void){
     const {signal}=this.events;
     const click=(id:string,fn:()=>void)=>get(id).addEventListener('click',fn,{signal});
@@ -48,7 +48,15 @@ export class ClusterMap {
       this.disk=true;this.center=this.host.center;void this.load();
     });
     click('cluster-lookup',()=>this.lookup());
-    click('cluster-select',()=>{if(this.selected){this.select(this.selected.id+':b');this.panel.close();}});
+    click('cluster-select',()=>{
+      if(!this.selected) return;
+      const targetId=this.region.defaultTargetFor(this.selected.id);
+      if(this.select(targetId)) this.panel.close();
+      else {
+        this.status='无法解析目标天体：'+targetId;
+        this.draw();
+      }
+    });
     this.input.addEventListener('keydown',e=>{
       e.stopPropagation();
       if(e.key==='Enter'){e.preventDefault();this.lookup();}
@@ -222,7 +230,7 @@ export class ClusterMap {
     get('cluster-status').textContent=this.status;
     (get('cluster-enter') as HTMLButtonElement).disabled=!this.host||this.host.legacy||this.disk||this.busy;
     (get('cluster-select') as HTMLButtonElement).disabled=!this.selected;
-    (get('cluster-select') as HTMLButtonElement).dataset.id=this.selected?this.selected.id+':b':'';
+    (get('cluster-select') as HTMLButtonElement).dataset.id=this.selected?this.region.defaultTargetFor(this.selected.id):'';
     (get('cluster-back') as HTMLButtonElement).disabled=!this.disk;
   }
   dispose(){this.release();this.events.abort();this.resize.disconnect();this.panel.close();}

@@ -280,10 +280,13 @@ export class ProceduralTerrain implements TerrainSource {
     const continents = this.band(dir, p.continentFrequency, p.octaves, 0.5, cellArc, R, 0);
     // 山地只在大陆高处出现，用大陆项做调制，避免「到处一样」的噪声地形
     const landMask = Math.max(p.basinRelief ?? 0,smoothstep(-0.1, 0.3, continents));
-    const m = this.band(dir, p.mountainFrequency, p.octaves, 0.62, cellArc, R, 1);
-    // 脊状噪声：|m| 越小越接近山脊线，得到比纯 fBm 更锐利的山脊
-    const ridged = 1 - Math.abs(m);
-    const mountains = (ridged * ridged - 0.5) * landMask * p.mountainAmplitude * profile.mountainGain;
+    const mBand = this.bandWithVariance(dir, p.mountainFrequency, p.octaves, 0.62, cellArc, R, 1);
+    // Variance-conserving expectation of (1 - |m|)^2 when high octaves are band-limited out:
+    // E[|X|] ≈ sqrt(mu^2 + (2/pi)*sigma^2), E[X^2] = mu^2 + sigma^2.
+    // At cellArc = 0 (fine LOD), sigma = 0 so this is bit-identical to (1 - |m|)^2.
+    const mAbsExp = Math.sqrt(mBand.value * mBand.value + (2 / Math.PI) * mBand.unresolvedVar);
+    const mRidgedSq = Math.max(0, 1 - 2 * mAbsExp + mBand.value * mBand.value + mBand.unresolvedVar);
+    const mountains = (mRidgedSq - 0.5) * landMask * p.mountainAmplitude * profile.mountainGain;
     // 局部丘陵：只在山地区域叠加，给近地视角提供可读的起伏
     const d = this.band(
       dir,
@@ -309,7 +312,7 @@ export class ProceduralTerrain implements TerrainSource {
 
     // 沙丘：干旱区的特征性地貌（M2）
     if (profile.duneAmplitude > 0) {
-      const dune = this.band(
+      const duneBand = this.bandWithVariance(
         dir,
         profile.duneFrequency,
         3,
@@ -318,11 +321,11 @@ export class ProceduralTerrain implements TerrainSource {
         R,
         4,
       );
-      // 脊线：|dune| 越小越接近脊，sharpness 越大脊越锐
-      const crest = 1 - Math.abs(dune);
+      const duneAbsExp = Math.sqrt(duneBand.value * duneBand.value + (2 / Math.PI) * duneBand.unresolvedVar);
+      const duneRidgedSq = Math.max(0, 1 - 2 * duneAbsExp + duneBand.value * duneBand.value + duneBand.unresolvedVar);
       const shaped =
-        profile.duneSharpness * (crest * crest * 2 - 1) +
-        (1 - profile.duneSharpness) * dune;
+        profile.duneSharpness * (duneRidgedSq * 2 - 1) +
+        (1 - profile.duneSharpness) * duneBand.value;
       h += shaped * profile.duneAmplitude * landMask;
     }
 
@@ -337,15 +340,18 @@ export class ProceduralTerrain implements TerrainSource {
     // Filter the fold itself as the last octave disappears. Workers and
     // walking/collision queries use this exact same spherical field.
     if (p.relief === 'impacts/2' && cellArc < 410) {
-      const ridge = this.band(dir, R/820, 6, 0.54, cellArc, R, 6);
-      const crest = Math.sqrt(ridge*ridge + 0.00036) - 0.018;
+      const ridgeBand = this.bandWithVariance(dir, R/820, 6, 0.54, cellArc, R, 6);
+      const ridge = ridgeBand.value;
+      const crest = Math.sqrt(ridge*ridge + 0.00036 + ridgeBand.unresolvedVar) - 0.018;
       const ejecta = smoothstep(-0.22, 0.30, d);
       const shoulder = (0.15 - Math.min(1, crest)) * (12 + ejecta * 100);
       // A scarp has one steep wall and a sloping apron. Shorter folds
       // feather out on the apron and disappear independently with LOD.
       const ledge = 0.54 - smoothstep(-0.09, 0.052, ridge);
-      const fracture = cellArc < 98 ? this.band(dir, R/196, 5, 0.54, cellArc, R, 7) : 0;
-      const fold = Math.sqrt(fracture*fracture + 0.00018);
+      const fractureBand = cellArc < 98
+        ? this.bandWithVariance(dir, R/196, 5, 0.54, cellArc, R, 7)
+        : { value: 0, unresolvedVar: 0 };
+      const fold = Math.sqrt(fractureBand.value*fractureBand.value + 0.00018 + fractureBand.unresolvedVar);
       const shards = (0.13 - Math.min(0.63, fold)) * (1 - smoothstep(29,98,cellArc));
       const broken = (0.20 + 0.80 * (1 - ejecta)) * (1 - smoothstep(0.11, 0.39, crest));
       const ridgeDetail = shoulder + broken * (ledge * 44 + shards * 61);
@@ -354,7 +360,8 @@ export class ProceduralTerrain implements TerrainSource {
     if(p.relief==='ice-rifts/1'){
       // Broad, winding fractures in the ice shell, filtered before they
       // become sub-grid. The material picks up their depth and slopes.
-      const width=Math.abs(this.band(dir,6.5,5,0.48,cellArc,R,2));
+      const riftBand=this.bandWithVariance(dir,6.5,5,0.48,cellArc,R,2);
+      const width=Math.sqrt(riftBand.value*riftBand.value+(2/Math.PI)*riftBand.unresolvedVar);
       const resolved=1-smoothstep(R/850,R/180,cellArc);
       h+=resolved*(145*(1-smoothstep(0.012,0.043,Math.abs(width-0.05)))-
         710*(1-smoothstep(0.001,0.034,width)));
@@ -405,6 +412,47 @@ export class ProceduralTerrain implements TerrainSource {
       freq *= 2;
     }
     return norm > 0 ? sum / norm : 0;
+  }
+
+  /**
+   * Like band(), but also returns the normalized variance of attenuated high octaves
+   * so nonlinear folds (1 - |x|)^2 keep a consistent expected value across all LODs.
+   * NOISE_VAR ≈ 0.082 matches 3D simplex/gradient noise variance (~sigma ≈ 0.286).
+   */
+  private bandWithVariance(
+    dir: Vec3,
+    baseFrequency: number,
+    octaves: number,
+    gain: number,
+    cellArc: number,
+    R: number,
+    bandIndex: number,
+  ): { value: number; unresolvedVar: number } {
+    const NOISE_VAR = 0.066;
+    const off = BAND_OFFSETS[bandIndex]!;
+    let amp = 1;
+    let freq = baseFrequency;
+    let sum = 0;
+    let norm = 0;
+    let missingVar = 0;
+    for (let i = 0; i < octaves; i++) {
+      const wavelength = R / freq;
+      const w = cellArc > 0 ? smoothstep(2, 4, wavelength / cellArc) : 1;
+      if (w > 0) {
+        sum +=
+          amp *
+          w *
+          this.noise.noise3(dir[0] * freq + off[0], dir[1] * freq + off[1], dir[2] * freq + off[2]);
+      }
+      if (w < 1) {
+        missingVar += amp * amp * (1 - w * w) * NOISE_VAR;
+      }
+      norm += amp;
+      amp *= gain;
+      freq *= 2;
+    }
+    const inv = norm > 0 ? 1 / norm : 0;
+    return { value: sum * inv, unresolvedVar: missingVar * inv * inv };
   }
 }
 
@@ -499,7 +547,7 @@ export const buildTileFromSource = (
       // 幅度按 cellArc 平滑衰减（cellArc ≤ 2 m 满幅，≥ 6 m 归零），
       // 这样只有真正足够密的瓦片才带微观细节，粗层级不产生摩尔纹。
       const detailAmp = cellArc <= 2 ? 1 : cellArc >= 6 ? 0 : 1 - (cellArc - 2) / 4;
-      details[idx] = detailAmp === 0 ? 0 : detailAmp * bakedDetail(dir);
+      details[idx] = detailAmp === 0 ? 0 : detailAmp * bakedDetail(dir, R, cellArc);
       const n = surfaceNormal(source, dir, h, eps, R, cellArc);
       normals[idx * 3] = n[0];
       normals[idx * 3 + 1] = n[1];
@@ -868,12 +916,15 @@ const valueNoise3 = (x: number, y: number, z: number): number => {
   return c0 * (1 - w) + c1 * w;
 };
 
-export const bakedDetail = (dir: Vec3): number => {
-  // 用方向 × 行星尺度换算到「米」，但**在 double 里**做，不经过 GPU。
+export const bakedDetail = (dir: Vec3, radius = 6_371_000, cellArc = 0): number => {
+  // 用方向 × 实际行星半径换算到「米」，并在 double 里按采样间距做 Nyquist 频带权重，消除 L16–L18 闪烁。
   const s = 1 / 6; // 约 6 m 的基频
-  const a = valueNoise3(dir[0] * 6_371_000 * s, dir[1] * 6_371_000 * s, dir[2] * 6_371_000 * s);
-  const b = valueNoise3(dir[0] * 6_371_000 * s * 2.5, dir[1] * 6_371_000 * s * 2.5, dir[2] * 6_371_000 * s * 2.5);
-  const c = valueNoise3(dir[0] * 6_371_000 * s * 6, dir[1] * 6_371_000 * s * 6, dir[2] * 6_371_000 * s * 6);
+  const wA = cellArc > 0 ? smoothstep(2, 4, 6 / cellArc) : 1;
+  const wB = cellArc > 0 ? smoothstep(2, 4, 2.4 / cellArc) : 1;
+  const wC = cellArc > 0 ? smoothstep(2, 4, 1.0 / cellArc) : 1;
+  const a = wA > 0 ? wA * valueNoise3(dir[0] * radius * s, dir[1] * radius * s, dir[2] * radius * s) : 0;
+  const b = wB > 0 ? wB * valueNoise3(dir[0] * radius * s * 2.5, dir[1] * radius * s * 2.5, dir[2] * radius * s * 2.5) : 0;
+  const c = wC > 0 ? wC * valueNoise3(dir[0] * radius * s * 6, dir[1] * radius * s * 6, dir[2] * radius * s * 6) : 0;
   return a * 0.55 + b * 0.3 + c * 0.15;
 };
 

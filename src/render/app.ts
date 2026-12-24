@@ -31,8 +31,11 @@ import { proceduralWorld, type World } from '../universe/world.ts';
 import {
   ACESFilmicToneMapping,
   AmbientLight,
+  BufferAttribute,
+  BufferGeometry,
   Color,
   DirectionalLight,
+  Group,
   HemisphereLight,
   Matrix4,
   Mesh,
@@ -56,8 +59,12 @@ import { BodyRuntime } from './bodyRuntime.ts';
 import { createStarField, type StarField } from './stars.ts';
 import { apparentDisc, createPointLightImage, localLightWeight, reflectedPhase, skyContrast } from './apparent.ts';
 import { createSectorSky } from './sectorSky.ts';
-import { LY, stellarPoint, starName } from '../universe/sector.ts';
-import { clusterBoundary, clusterHostAt, limitClusterVelocity, type ClusterBoundary, type ClusterPoint } from '../universe/cluster.ts';
+import { LY, starAt, stellarPoint, starName } from '../universe/sector.ts';
+import { clusterBoundary, clusterDelta, clusterHostAt, limitClusterVelocity, type ClusterBoundary, type ClusterPoint } from '../universe/cluster.ts';
+import {
+  evaluateSceneObservation,
+  resolveRevisitFlightMode,
+} from '../universe/observationFacts.ts';
 import { isClusterStar } from '../universe/clusterStars.ts';
 import { galaxyAt } from '../universe/group.ts';
 import { galacticPosition } from '../universe/galaxy.ts';
@@ -87,7 +94,7 @@ import {
   FullCodexStore,
   type FullCodexSnapshot,
 } from '../codex/atlasCodexCatalog.ts';
-import { type CodexObservation } from '../codex/codexManager.ts';
+import { type CodexDiscoveryRecord, type CodexObservation, type CodexObservationContext } from '../codex/codexManager.ts';
 import { CodexModal } from '../ui/codexModal.ts';
 import { PhotoModeController, type PhotoModeState } from '../ui/photoMode.ts';
 import {
@@ -98,8 +105,12 @@ import {
 import {
   BookmarkModal,
   BookmarkStore,
+  captureCanvasCloseupThumbnail,
+  captureCanvasThumbnail,
   type ExplorerBookmark,
 } from '../ui/bookmarks.ts';
+import { computeEclipse, type EclipseOccluder } from './eclipse.ts';
+import { resolveCodexHabitat, supportsBioLunarFlora } from '../codex/habitatResolver.ts';
 import {
   SettingsModal,
   SettingsStore,
@@ -136,7 +147,7 @@ import {
   type BodyDefinition,
 } from '../universe/bodies.ts';
 import { createLunarSky } from './lunarSky.ts';
-import { ParentGlobe } from './parentGlobe.ts';
+import { ParentGlobe, ProxyGlobeCache } from './parentGlobe.ts';
 import { StellarDisc } from './stellarDisc.ts';
 import { GalaxyMap } from '../ui/galaxyMap.ts';
 import { SystemDirectory } from '../ui/directory.ts';
@@ -182,7 +193,18 @@ export interface AppState {
   readonly utc: string | null;
   readonly clockRate: number;
   readonly mouseMode: InputManager['mouseMode'];
-  readonly inspection:{name:string;targetId:string;distance:number;x:number;y:number;remote:boolean}|null;
+  readonly inspection: {
+    readonly kind?: 'body' | 'subject';
+    readonly name: string;
+    readonly targetId: string;
+    readonly distance: number;
+    readonly x: number;
+    readonly y: number;
+    readonly remote: boolean;
+    readonly trait?: string;
+    readonly unlocked?: boolean;
+    readonly hasCloseup?: boolean;
+  } | null;
   readonly cruise: Guidance['phase'] | null;
   readonly target: {id:string;name:string;distance:number};
   readonly sector: {
@@ -200,6 +222,8 @@ export interface AppState {
   /** 活动天体 ID（M3-A 新增）。 */
   readonly activeBodyId: string;
   readonly bodyName: string;
+  /** 当前近地生态区名称（仅在可登陆星球近地且识别到生态区时提供）。 */
+  readonly biomeLabel?: string | null;
   /** 该天体是否允许登陆。 */
   readonly landable: boolean;
   /** 被拒绝登陆的原因；null 表示未被拒绝。 */
@@ -369,6 +393,7 @@ export class ExplorerApp {
   private readonly directory?:SystemDirectory;
   private readonly galaxyMap?:GalaxyMap;
   private readonly parentGlobe=new ParentGlobe();
+  private readonly approachGlobes = new ProxyGlobeCache(4, 2);
   private readonly planetEcology: PlanetEcologyLayer;
   private readonly underwaterOptics = new UnderwaterOptics();
   private readonly coralReef: CoralReefLayer;
@@ -394,6 +419,22 @@ export class ExplorerApp {
   private readonly discoveryToast: HTMLElement | null = typeof document !== 'undefined' ? document.getElementById('discovery-toast') : null;
   private discoveryTimer: number | null = null;
   private lastDiscoveredBiome: PlanetBiomeId | null = null;
+  private unlockAudioHandler: (() => void) | null = null;
+  private readonly reentryGlowEl: HTMLElement | null = typeof document !== 'undefined' ? document.getElementById('reentry-glow') : null;
+  private prevCruisePhase: Guidance['phase'] | null = null;
+  private prevFlightMode: FlightMode = 'fly';
+  private prevGrounded = false;
+  private prevVerticalSpeed = 0;
+  private prevSubmerged = false;
+  private stridePhase = 0;
+  private lastStepHalf = 0;
+  private visualBankRad = 0;
+  private ambientCueTimer = 8;
+  private lastEclipseAnnounced = '';
+  private prevEcoReadyTrees = false;
+  private readonly ringHintBodies = new Set<string>();
+  private pendingRevisit = false;
+  private pendingRevisitMode: FlightMode | null = null;
   private baseFov = 60;
   private wallClock = 0;
   private readonly options: AppOptions;
@@ -436,6 +477,31 @@ export class ExplorerApp {
   private longRoute = false;
   private routeLength = 0;
   private magnification=1;
+  private qualityTier: QualityTier | null = null;
+  private readonly solarDemStarted = new Set<string>();
+  private solarPrefetchTimer: number | null = null;
+  private prewarmedTerrain = false;
+  private readonly prewarmedProxyIds = new Set<string>();
+  private prewarmTimer: number | null = null;
+  private proxyPrewarmTimer: number | null = null;
+  private pendingFirstDrawBodyId: string | null = null;
+  private readonly transitionEvents: Array<{
+    stage: string;
+    bodyId: string;
+    atMs: number;
+    durationMs: number;
+    detail?: string;
+  }> = [];
+  private readonly longFrames: Array<{
+    frame: number;
+    bodyId: string;
+    agl: number;
+    cruise: string | null;
+    totalMs: number;
+    tileUpdateMs: number;
+    scatterMs: number;
+    renderMs: number;
+  }> = [];
   private cruise: Guidance['phase'] | null = null;
   private clockRate: number;
   private activePreset: string | null = null;
@@ -475,11 +541,32 @@ export class ExplorerApp {
     this.world=options.world ?? proceduralWorld(options.oblate,options.syntheticDem);
     this.system=this.world.system;
     this.clockRate=options.timeScale;
-    this.hud = new Hud(hudElements);
-    if(this.world.neighborhood) this.galaxyMap=new GalaxyMap(this.world.neighborhood,
-      id=>this.selectSectorGoal(id),()=>this.systemPositionAt(this.simTime));
-    if(this.world.neighborhood) this.directory=new SystemDirectory(this.world.neighborhood,
-      id=>this.selectSectorGoal(id),id=>this.distanceToBody(id));
+    this.hud = new Hud({
+      ...hudElements,
+      onOpenKeybindings: () => { this.settingsModal.openToKeybindings(); },
+    });
+    if (!options.manual) this.loadDiscovered();
+    if(this.world.neighborhood) this.galaxyMap=new GalaxyMap(
+      this.world.neighborhood,
+      id=>this.selectSectorGoal(id),
+      ()=>this.systemPositionAt(this.simTime),
+      {
+        getVisitedStarIds: () => this.collectVisitedStarIds(),
+        getBookmarkedStarIds: () => this.collectBookmarkedStarIds(),
+        getSimTime: () => this.simTime,
+      },
+    );
+    if(this.world.neighborhood) this.directory=new SystemDirectory(
+      this.world.neighborhood,
+      id=>this.selectSectorGoal(id),
+      id=>this.distanceToBody(id),
+      bodyId => ({
+        visited: this.discovered.has('body:' + bodyId),
+        bookmarked: this.bookmarkStore.list().some((b) => b.bodyId === bodyId),
+      }),
+      (id, t) => this.system.bodyPositionAt(id, t),
+      () => { this.scannerOverlay.clear(); },
+    );
     this.scene.background = new Color(0x01030a);
 
     // ── 光照 ──────────────────────────────────────────────
@@ -517,23 +604,38 @@ export class ExplorerApp {
     this.scatter = createScatterLayer(this.activeRuntime.spinAxis);
     this.scene.add(this.scatter.grass, this.scatter.rock, this.scatter.treeCanopy, this.scatter.treeTrunk,
       ...this.scatter.distant.meshes);
-    this.planetEcology = new PlanetEcologyLayer(this.scene);
+    const attachAir = (m: import('three/webgpu').MeshStandardNodeMaterial) => { this.scatter.air.attach(m); };
+    this.planetEcology = new PlanetEcologyLayer(this.scene, { onMaterial: attachAir });
     this.coralReef = new CoralReefLayer(this.scene, this.underwaterOptics);
-    this.landmark = new LandmarkLayer(this.scene);
+    this.landmark = new LandmarkLayer(this.scene, { onMaterial: attachAir });
     this.marineLife = new MarineLifeLayer(this.scene, this.underwaterOptics);
     this.aerialLife = new AerialLifeLayer(this.scene);
-    this.alienWorld = new AlienWorldLayer(this.scene);
-    this.summerMeadow = new SummerMeadowLayer(this.scene);
+    this.alienWorld = new AlienWorldLayer(this.scene, { onMaterial: attachAir });
+    this.summerMeadow = new SummerMeadowLayer(this.scene, { onMaterial: attachAir });
     this.weatherLayer = new WeatherParticleLayer(this.scene);
     this.planetaryRings = new PlanetaryRingSystem(this.scene);
     this.codex = new FullCodexStore(!options.manual);
     this.codexModal = new CodexModal(this.codex, {
       onScan: () => { this.scanCodex(); },
       onGotoPreset: (presetId) => { this.applyPresetById(presetId); },
+      resolveHabitat: (entry) => resolveCodexHabitat(entry, this.world),
+      onNavigateBody: (bodyId, label) => {
+        if (this.selectSectorGoal(bodyId)) {
+          this.showToast(`已设为航向 · ${label}（按 P 巡航）`);
+        }
+      },
+      onRevisitCodex: (rec, label) => {
+        this.revisitCodexRecord(rec, label);
+      },
     });
     const initW = Math.max(1, canvas.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 1920));
     const initH = Math.max(1, canvas.clientHeight || (typeof window !== 'undefined' ? window.innerHeight : 1080));
-    this.scannerOverlay = new ScannerOverlay({ viewportWidth: initW, viewportHeight: initH, edgeMarginPx: 64 });
+    this.scannerOverlay = new ScannerOverlay({
+      viewportWidth: initW,
+      viewportHeight: initH,
+      edgeMarginPx: 64,
+      safeInsets: { topPx: 156, bottomPx: 124, leftPx: 30, rightPx: 204 },
+    });
     this.photoMode = new PhotoModeController({
       getSunElevationDeg: () => this.sunElevationDeg,
       getFovDeg: () => this.camera.fov,
@@ -550,6 +652,7 @@ export class ExplorerApp {
       renderFreshFrame: () => { this.renderer.render(this.scene, this.camera); },
       getCanvas: () => this.canvas,
       onCaptureFeedback: () => { this.soundscape.playShutter(); },
+      onSaveBookmark: () => { this.bookmarkModal.captureCurrent(); },
     });
     const navEl = typeof document !== 'undefined' ? document.querySelector<HTMLElement>('nav') : null;
     this.bookmarkStore = new BookmarkStore({ persist: !options.manual });
@@ -558,10 +661,58 @@ export class ExplorerApp {
         capturePose: () => {
           const fwd = quatRotate(this.flight.orientation, [0, 0, -1]);
           const up = quatRotate(this.flight.orientation, [0, 1, 0]);
-          const starId = this.world.neighborhood?.current.id;
+          const region = this.world.neighborhood;
+          const starId = region?.current.id;
+          const snap = this.flight.snapshot();
+          const body = this.activeBody;
+          const localUp = body.landable
+            ? surfaceCoordinates(this.terrain.shape, this.flight.position).dir
+            : normalize(this.flight.position);
+          let distanceFromHomeLy = 0;
+          if (region) {
+            try {
+              const homeStar = starAt([0, 0, 0], region.seed);
+              const obsPoint = region.clusterObserver(this.systemPositionAt(this.simTime));
+              distanceFromHomeLy = length(clusterDelta(stellarPoint(homeStar), obsPoint));
+            } catch {
+              distanceFromHomeLy = 0;
+            }
+          }
+          const parent = this.resolveParentBody(body);
+          let parentPosFixed: Vec3 | undefined;
+          let parentHasRings = false;
+          if (parent) {
+            const activeState = this.system.bodyStateAt(body.id, this.simTime);
+            const pPos = this.system.bodyPositionAt(parent.id, this.simTime);
+            parentPosFixed = quatRotate(quatConjugate(activeState.fixedRotation), sub(pPos, activeState.position));
+            parentHasRings = parent.kind === 'gasgiant' && resolveRingSpecForBody(parent) !== null;
+          }
+          const centeredSubject = this.inspectNearbySubject();
+          const aspect =
+            this.canvas.clientHeight > 0
+              ? this.canvas.clientWidth / this.canvas.clientHeight
+              : this.camera.aspect || 16 / 9;
+          const observation = evaluateSceneObservation({
+            ...(region ? { seed: region.seed } : {}),
+            distanceFromHomeLy,
+            bodyLandable: body.landable,
+            bodyRadius: body.radius,
+            altitudeAboveGround: snap.altitudeAboveGround,
+            localUp,
+            cameraPos: this.flight.position,
+            cameraForward: fwd,
+            cameraUp: up,
+            fovDeg: this.camera.fov,
+            zoom: this.camera.zoom,
+            aspect,
+            ...(parent ? { parentBodyId: parent.id, parentName: parent.name, parentRadius: parent.radius, parentHasRings } : {}),
+            ...(parentPosFixed ? { parentPosFixed } : {}),
+            ...(centeredSubject ? { subjectId: centeredSubject.targetId, subjectLabel: centeredSubject.name } : {}),
+          });
           return {
-            bodyId: this.activeBody.id,
-            bodyName: this.activeBody.name,
+            bodyId: body.id,
+            bodyName: body.name,
+            ...(body.surfaceStyle ? { bodyStyle: body.surfaceStyle } : {}),
             ...(starId !== undefined ? { starId } : {}),
             position: [this.flight.position[0], this.flight.position[1], this.flight.position[2]],
             forward: [fwd[0], fwd[1], fwd[2]],
@@ -569,14 +720,29 @@ export class ExplorerApp {
             sunElevationDeg: this.sunElevationDeg,
             simTime: this.simTime,
             zoom: this.camera.zoom,
-            ...(this.activeBody.terrain?.relief ? { relief: this.activeBody.terrain.relief } : {}),
+            flightMode: this.flight.mode,
+            ...(body.terrain?.relief ? { relief: body.terrain.relief } : {}),
             weatherMode: this.weatherLayer.modeOverride,
             fovDeg: this.camera.fov,
+            observation,
           };
         },
         renderFreshFrame: () => { this.renderer.render(this.scene, this.camera); },
         getCanvas: () => this.canvas,
         onTeleport: (bm) => { this.teleportToBookmark(bm); },
+        onNavigate: (bm) => {
+          const region = this.world.neighborhood;
+          if (bm.observation?.seed !== undefined && region && bm.observation.seed !== region.seed) {
+            this.showToast(`探索手账 · 该记录属于种子 ${bm.observation.seed}（当前种子 ${region.seed}）`);
+            return false;
+          }
+          if (this.selectSectorGoal(bm.bodyId)) {
+            this.showToast(`探索手账 · 已设为航向「${bm.bodyName}」（按 P 巡航飞回）`);
+            return true;
+          }
+          this.showToast(`探索手账 · 无法解析目标天体 ${bm.bodyName}`);
+          return false;
+        },
         onToast: (msg) => { this.showToast(msg); },
       },
       { store: this.bookmarkStore, toggleKey: null, buttonContainer: navEl },
@@ -590,6 +756,7 @@ export class ExplorerApp {
         onWeatherChange: (mode) => { this.weatherLayer.setOverride(mode); },
         onMouseSensitivityChange: (sens, invertY) => { this.input.setMouseOptions(sens, invertY); },
         onAudioChange: (vol, muted) => { this.soundscape.setVolume(vol, muted); },
+        onOnboardingChange: () => { this.syncScannerSafeInsets(); },
         getGpuDiagnostics: () => ({
           requestedBackend: this.backend.requested,
           actualBackend: this.backend.actual,
@@ -660,6 +827,7 @@ export class ExplorerApp {
     this.input.bind(canvas);
     window.addEventListener('keydown', this.onDebugKey);
     const unlockAudio = () => this.soundscape.unlock();
+    this.unlockAudioHandler = unlockAudio;
     canvas.addEventListener('pointerdown', unlockAudio, { once: true });
     window.addEventListener('keydown', unlockAudio, { once: true });
   }
@@ -684,7 +852,73 @@ export class ExplorerApp {
       throw error;
     }
     app.ready = true;
+    // 统一入口首屏就绪后异步预取太阳系默认目标地球 DEM（不阻塞出生星球可操作性）
+    if (!opts.manual && app.world.neighborhood) {
+      app.solarPrefetchTimer = window.setTimeout(() => {
+        app.solarPrefetchTimer = null;
+        if (!app.disposed) app.prefetchSolarDemForBody('sol:earth');
+      }, 1500);
+    }
     return app;
+  }
+
+  private recordTransition(stage: string, bodyId: string, durationMs: number, detail?: string): void {
+    if (this.transitionEvents.length >= 96) this.transitionEvents.shift();
+    this.transitionEvents.push({
+      stage,
+      bodyId,
+      atMs: Math.round(performance.now() * 10) / 10,
+      durationMs: Math.round(durationMs * 100) / 100,
+      ...(detail !== undefined ? { detail } : {}),
+    });
+  }
+
+  transitionMetrics() {
+    return {
+      events: [...this.transitionEvents],
+      longFrames: [...this.longFrames],
+    };
+  }
+
+  private prefetchSolarDemForBody(bodyId: string): void {
+    const region = this.world.neighborhood;
+    if (!region || !this.world.regions.has(bodyId)) return;
+    if (this.solarDemStarted.has(bodyId)) return;
+    const current = this.world.surfaces.get(bodyId);
+    if (current && current.kind === 'rasterComposite' && current.grids.length > 0) return;
+    const entry = this.world.regions.get(bodyId)!;
+    this.solarDemStarted.add(bodyId);
+    const url = new URL(import.meta.env.BASE_URL + entry.url, document.baseURI);
+    void readRegion(url, AbortSignal.timeout(15_000))
+      .then((grids) => {
+        if (this.disposed || grids.length === 0) return;
+        const target = region.resolve(bodyId);
+        if (!target || !target.terrain) return;
+        const baseDesc = this.world.surfaces.get(bodyId);
+        const shape = baseDesc?.shape ?? (bodyId === 'sol:earth'
+          ? { kind: 'oblate' as const, a: target.radius, b: target.radius * (1 - 1 / 298.257222101) }
+          : { kind: 'sphere' as const, radius: target.radius });
+        region.setSurfaceOverride(bodyId, {
+          kind: 'rasterComposite',
+          bodyId,
+          params: target.terrain,
+          shape,
+          grids,
+        });
+        if (this.activeBodyId === bodyId) {
+          void this.reloadTerrain(true);
+        }
+      })
+      .catch(() => {
+        this.solarDemStarted.delete(bodyId);
+      });
+  }
+
+  private effectiveSplitThresholdPx(): number {
+    if (this.qualityTier === 'low') return 2.8;
+    if (this.qualityTier === 'high') return 1.5;
+    if (this.qualityTier === 'medium') return 2.0;
+    return this.options.splitThresholdPx;
   }
 
   private makeRuntime(body: BodyDefinition, descriptor: TerrainDescriptor, retiring?:BodyRuntime): BodyRuntime {
@@ -693,7 +927,7 @@ export class ExplorerApp {
       : Math.max(1, Math.floor(options.workerCount / this.world.surfaces.size));
     return new BodyRuntime(body, this.scene, this.renderer, {
       descriptor, retiring,
-      gridSize: options.gridSize, maxLevel: options.maxLevel, splitThresholdPx: options.splitThresholdPx,
+      gridSize: options.gridSize, maxLevel: options.maxLevel, splitThresholdPx: this.effectiveSplitThresholdPx(),
       workerCount: count, maxConcurrentRequests: count * 2, maxQueuedRequests: 1536,
       maxCacheBytes: 256 * 1024 * 1024, maxCacheEntries: 4000, skirt: options.skirt,
     });
@@ -736,6 +970,10 @@ export class ExplorerApp {
         this.runtimes.set(body.id,rt);
         this.samplers.set(body.id,sampler);
         rt.setActive(true);
+        if (this.pilot !== null && body.id === PILOT_MANIFEST.region.bodyId) {
+          this.pilotMaterials = rt.materials;
+          rt.materials.setPilotDensity(this.pilot.density);
+        }
         this.setDebugMode(mode);
         this.flight.refreshGround();
         prev.dispose();
@@ -796,12 +1034,21 @@ export class ExplorerApp {
           x:0.5+local[0]/(2*h*this.camera.aspect),y:0.5-local[1]/(2*h)};
       }
     }
-    const targets=region.targets.map(b=>({id:b.id,landable:b.landable,
-      type:b.stellar ? bodyLabel(b) : b.name.slice(region.targets[0]!.name.length+1)+' '+bodyLabel(b)}));
+    const targets=region.targets.map(b=>{
+      const host=region.targets[0]!;
+      const code=b.name.startsWith(host.name+' ')?b.name.slice(host.name.length).trim():'';
+      const type=b.kind==='star'
+        ? bodyLabel(b)
+        : code
+          ? code+' '+bodyLabel(b)
+          : b.name+' '+bodyLabel(b);
+      return {id:b.id,landable:b.landable,type};
+    });
     const boundary=isClusterStar(star)?clusterBoundary(region.clusterObserver(position)):null;
     const eye=region.cluster.enabled?region.clusterObserver(position):undefined;
     const snapshot=region.cluster.current,visual=this.stars.clusterStats;
     const host=eye?clusterHostAt(region.seed,eye)?.name:galaxyAt(region.observer(position))?.name;
+    const starKelvin=this.system.star.stellar?.kelvin ?? region.starKelvin(star);
     return {galaxy:host??null,atlasCount:region.atlas.length,
       cluster:eye?{observer:eye,ready:!!snapshot,proxies:snapshot?.proxies.length??0,details:snapshot?.details.length??0,
         partitions:snapshot?.stats.partitions??0,bytes:(snapshot?.stats.partitionBytes??0)+(snapshot?.stats.atlasBytes??0),error:region.cluster.error,
@@ -809,20 +1056,32 @@ export class ExplorerApp {
         fadingDetails:visual?.fadingDetails??0,promotions:visual?.promotions??0,
         demotions:visual?.demotions??0,detailWeights:visual?.detailWeights??[]}:undefined,
       goalGalaxy:(isClusterStar(region.goal)?region.goal.host.name:galaxyAt(galacticPosition(region.goal))?.name)??null,routeLength:this.cruise?this.routeLength:0,
-      anchor:star.id,home:region.homePlanet,kelvin:star.kelvin,drive:this.drive,stars:region.sky.length,targets,boundary,
+      anchor:star.id,home:region.homePlanet,kelvin:starKelvin,drive:this.drive,stars:region.sky.length,targets,boundary,
       runtimes:this.runtimes.size,proxies:this.proxies.size,localCount:region.local.length,parentGlobe:this.parentGlobe.ready,zoom:this.camera.zoom,focus};
   }
 
-  private selectSectorGoal(id:string):void {
-    if(this.world.neighborhood?.select(id)) this.cruise=null;
+  private selectSectorGoal(id:string):boolean {
+    const ok=this.world.neighborhood?.select(id) ?? false;
+    if(ok){
+      this.cruise=null;
+      this.prefetchSolarDemForBody(id);
+    } else if (!this.options.manual) {
+      this.showToast('无法解析目标天体：'+id+'（原航向保持不变）');
+    }
+    return ok;
   }
 
   /** Same controls as flight, with a distance limited speed in deep space.
    * The nearest local body sets the braking distance, not the chosen target. */
+  private nearestSurfaceGap(): number {
+    let gap = this.flight.snapshot().altitudeAboveGround;
+    for (const body of this.localBodies) gap = Math.min(gap, this.distanceToBody(body.id) - body.radius);
+    return gap;
+  }
+
   private manualDrive(input:FlightIntent):Vec3|undefined {
     if(!this.drive || this.flight.mode!=='fly') return;
-    let gap=this.flight.snapshot().altitudeAboveGround;
-    for (const body of this.localBodies) gap=Math.min(gap,this.distanceToBody(body.id)-body.radius);
+    const gap = this.nearestSurfaceGap();
     if(gap<100000) return;
     const axis=this.flight.flightAxes(input);
     const speed=Math.min(gap*0.95,LY*(input.boost?0.75:0.15)*this.flight.speedScale,LY);
@@ -831,6 +1090,7 @@ export class ExplorerApp {
 
   private syncProxies():void {
     this.parentGlobe.dispose();
+    this.approachGlobes.dispose();
     // BUG-037 配合：跨恒星系换锚时原位复用已编译的 StellarDisc，避免释放 Three.js 恒星管线触发 300ms 重编译长帧。
     let reusableStarDisc: { mesh: StellarDisc; light: ReturnType<typeof createPointLightImage> & { toSun: Vector3 } } | null = null;
     for(const [id,mesh] of this.proxies) {
@@ -883,6 +1143,78 @@ export class ExplorerApp {
       const warmth=Math.max(0,Math.min(1,(5772-star.kelvin)/2400));
       this.sun.color.setRGB(1+0.14*warmth,1-0.04*warmth,1-0.26*warmth);
     }
+    this.prewarmLocalProxies();
+  }
+
+  /**
+   * 仅 WebGPU + 非手动 + 巡航途中触发的轻量异步管线预热。
+   * 使用脱离场景的临时浅壳网格对齐实际顶点属性，绝不修改场景内 visible 状态或阻塞主线程。
+   */
+  private prewarmCruisePipelines(): void {
+    if (this.disposed || this.backend.actual !== 'webgpu' || this.options.manual) return;
+    if (!this.cruise || this.cruise === '抵达') return;
+    if (!this.prewarmedTerrain) {
+      this.prewarmedTerrain = true;
+      const group = new Group();
+      const rt = this.activeRuntime;
+      const geoms: BufferGeometry[] = [];
+      try {
+        const tg = new BufferGeometry();
+        tg.setAttribute('position', new BufferAttribute(new Float32Array([0, 0, -5, 1, 0, -5, 0, 1, -5]), 3));
+        tg.setAttribute('normal', new BufferAttribute(new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]), 3));
+        tg.setAttribute('detail', new BufferAttribute(new Float32Array([0, 0, 0]), 1));
+        tg.setAttribute('elevation', new BufferAttribute(new Float32Array([10, 10, 10]), 1));
+        tg.setAttribute('slope', new BufferAttribute(new Float32Array([0, 0, 0]), 1));
+        tg.setAttribute('temperature', new BufferAttribute(new Float32Array([0.5, 0.5, 0.5]), 1));
+        tg.setAttribute('moisture', new BufferAttribute(new Float32Array([0.5, 0.5, 0.5]), 1));
+        tg.setIndex(new BufferAttribute(new Uint16Array([0, 1, 2]), 1));
+        geoms.push(tg);
+        // 明确预热 standardShaded（非 pilotShaded），防止从试点星球 0001 抵达地球时冷编译 _17 管线
+        const terrainMesh = new Mesh(tg, rt.materials.standardShaded);
+        terrainMesh.castShadow = true;
+        terrainMesh.receiveShadow = true;
+        terrainMesh.frustumCulled = false;
+        group.add(terrainMesh);
+
+        void this.renderer.compileAsync(group, this.camera, this.scene)
+          .catch(() => undefined)
+          .finally(() => { for (const g of geoms) g.dispose(); });
+      } catch {
+        for (const g of geoms) g.dispose();
+      }
+    }
+    this.prewarmLocalProxies();
+  }
+
+  private prewarmLocalProxies(): void {
+    if (this.disposed || this.backend.actual !== 'webgpu' || this.options.manual) return;
+    if (!this.cruise || this.cruise === '抵达') return;
+    if (this.proxyPrewarmTimer !== null) window.clearTimeout(this.proxyPrewarmTimer);
+    this.proxyPrewarmTimer = window.setTimeout(() => {
+      this.proxyPrewarmTimer = null;
+      if (this.disposed || !this.cruise || this.cruise === '抵达') return;
+      const group = new Group();
+      for (const body of this.localBodies) {
+        if (body.kind === 'star' || this.prewarmedProxyIds.has(body.id)) continue;
+        const mesh = this.proxies.get(body.id);
+        if (!mesh) continue;
+        this.prewarmedProxyIds.add(body.id);
+        const shallow = new Mesh(mesh.geometry, mesh.material);
+        shallow.frustumCulled = false;
+        group.add(shallow);
+        for (const child of mesh.children) {
+          if ((child as Mesh).isMesh === true) {
+            const cm = child as Mesh;
+            const sc = new Mesh(cm.geometry, cm.material);
+            sc.frustumCulled = false;
+            group.add(sc);
+          }
+        }
+      }
+      if (group.children.length > 0) {
+        void this.renderer.compileAsync(group, this.camera, this.scene).catch(() => undefined);
+      }
+    }, 120);
   }
 
   /** 当前流式运行时（可登陆）。 */
@@ -1006,6 +1338,8 @@ export class ExplorerApp {
     // parent may initially report a mountain where the bay will be.
     this.framing = terrain !== null &&
       (preset.heightAboveGround !== undefined || preset.altitude <= terrain.metadata.maxHeight);
+    this.pendingRevisit = false;
+    this.pendingRevisitMode = null;
     this.landingRefusal = null;
   }
 
@@ -1025,6 +1359,8 @@ export class ExplorerApp {
     this.flight.setPose(pos, forward, up, 'fly');
     this.activePreset = null;
     this.framing = false;
+    this.pendingRevisit = false;
+    this.pendingRevisitMode = null;
   }
 
   /** ECO-01B：站到试点花坡上，朝林缘看。仅入口/取证使用。 */
@@ -1122,10 +1458,26 @@ export class ExplorerApp {
 
   /** 主动生态扫描脉冲（Y 键与调试/测试共用），同步触发 3D 方位微标并收录 189 款全宇宙物种。 */
   scanCodex(): { newlyUnlocked: string[]; observedCount: number; unlockedCount: number; totalCount: number; markerCount: number } {
+    this.syncScannerSafeInsets();
     this.codexModal.triggerScanPulse();
     this.soundscape.playScan();
     const detailed = this.gatherNearbySpeciesDetailed();
-    const added = this.codex.observe(detailed, this.activeBody.name, 'scan');
+    const peekAdded = detailed.some((s) => {
+      const e = FULL_CODEX_BY_ID.get(s.id);
+      return e !== undefined && !this.codex.isUnlocked(e.id) && s.distance <= e.scanRadius * 1.85;
+    });
+    let scanThumb: string | undefined;
+    if (peekAdded && !this.options.manual) {
+      this.renderer.render(this.scene, this.camera);
+      scanThumb = captureCanvasThumbnail(this.canvas) ?? undefined;
+    }
+    const added = this.codex.observe(
+      detailed,
+      this.activeBody.name,
+      'scan',
+      scanThumb,
+      this.buildCodexContext('ambient'),
+    );
     const snap = this.codex.snapshot();
     const markers = this.projectScanMarkers(detailed);
     this.scannerOverlay.triggerPulse(markers, performance.now());
@@ -1351,10 +1703,15 @@ export class ExplorerApp {
       if (this.pilot !== null) this.releaseEcologyPilot();
     }
     this.framing = false;
+    this.pendingRevisit = false;
+    this.pendingRevisitMode = null;
     const last=region?.current;
     region?.anchor(id);
     if(region && region.current!==last) this.syncProxies();
     this.activeBodyId = id;
+    this.pendingFirstDrawBodyId = body.landable ? id : null;
+    const switchT0 = performance.now();
+    this.prefetchSolarDemForBody(id);
     const parentBody = this.resolveParentBody(body);
     if (parentBody && parentBody.terrain && (parentBody.atmosphere || parentBody.id === this.system.planet.id)) {
       const parentProxy = this.proxies.get(parentBody.id);
@@ -1368,6 +1725,7 @@ export class ExplorerApp {
     // Only switch the worker pool on entry into a new landable body's frame.
     // Flying through another star's neighborhood needs no terrain resources.
     if(region && body.landable && !this.runtimes.has(id)) {
+      const rtT0 = performance.now();
       const old=this.activeRuntime;
       const mode=old.materials.getMode();
       const rt=this.makeRuntime(body,this.world.surfaces.get(id)!,old);
@@ -1377,6 +1735,15 @@ export class ExplorerApp {
       this.runtimes.set(id,rt);
       this.samplers.set(id,new GroundSampler(rt.tiles,rt.terrain,body.radius));
       this.setDebugMode(mode);
+      this.recordTransition('makeRuntime', id, performance.now() - rtT0, rt.materials === old.materials ? 'reused-pipeline' : 'new-pipeline');
+    }
+    this.recordTransition('setActiveBody', id, performance.now() - switchT0);
+    if (body.kind === 'star' && this.cruise && this.cruise !== '抵达' && !this.options.manual && this.backend.actual === 'webgpu') {
+      if (this.prewarmTimer !== null) window.clearTimeout(this.prewarmTimer);
+      this.prewarmTimer = window.setTimeout(() => {
+        this.prewarmTimer = null;
+        this.prewarmCruisePipelines();
+      }, 120);
     }
     if (this.runtimes.has(id)) {
       this.streamingBodyId = id;
@@ -1390,6 +1757,7 @@ export class ExplorerApp {
       if (this.options.ecologyPilot && this.pilot === null) this.createEcologyPilot();
     }
     this.planetEcology.reset();
+    this.prevEcoReadyTrees = false;
     this.coralReef.reset();
     this.landmark.reset();
     this.marineLife.reset();
@@ -1551,10 +1919,18 @@ export class ExplorerApp {
     };
   }
 
-  /** Includes GPU buffers of a staged replacement during a terrain refresh. */
+  /** Includes GPU buffers of a staged replacement during a terrain refresh plus ecology GLB stores. */
   totalGpuBytes(): number {
-    let sum = this.parentGlobe.bytes+(this.terrainLoad.candidate?.gpuBytes ?? 0)+this.scatter.instanceBytes+(this.stars.instanceBytes??0);
+    let sum = this.parentGlobe.bytes + this.approachGlobes.bytes + (this.terrainLoad.candidate?.gpuBytes ?? 0) + this.scatter.instanceBytes + (this.stars.instanceBytes ?? 0);
     for (const rt of this.runtimes.values()) sum += rt.gpuBytes;
+    sum += this.planetEcology.diagnostics().store.residentBytes;
+    sum += this.coralReef.diagnostics().store.residentBytes;
+    sum += this.landmark.diagnostics().store.residentBytes;
+    sum += this.marineLife.diagnostics().store.residentBytes;
+    sum += this.aerialLife.diagnostics().store.residentBytes;
+    sum += this.alienWorld.diagnostics().store.residentBytes;
+    const smDiag = this.summerMeadow.diagnostics();
+    sum += smDiag.skinnedStore.residentBytes + smDiag.staticStore.residentBytes;
     return sum;
   }
 
@@ -1598,14 +1974,192 @@ export class ExplorerApp {
     return resolved ? [resolved] : hits;
   }
 
+  private buildCodexContext(photoKind: 'ambient' | 'closeup'): CodexObservationContext {
+    const fwd = quatRotate(this.flight.orientation, [0, 0, -1]);
+    const up = quatRotate(this.flight.orientation, [0, 1, 0]);
+    const region = this.world.neighborhood;
+    return {
+      bodyId: this.activeBody.id,
+      ...(region ? { starId: region.current.id, seed: region.seed } : {}),
+      position: [this.flight.position[0], this.flight.position[1], this.flight.position[2]],
+      forward: [fwd[0], fwd[1], fwd[2]],
+      up: [up[0], up[1], up[2]],
+      simTime: this.simTime,
+      flightMode: this.flight.mode,
+      zoom: this.camera.zoom,
+      fovDeg: this.camera.fov,
+      photoKind,
+    };
+  }
+
+  private inspectNearbySubject(): AppState['inspection'] {
+    if (!this.activeBody.landable) return null;
+    const agl = this.flight.snapshot().altitudeAboveGround;
+    if (agl > 160) return null;
+    const detailed = this.gatherNearbySpeciesDetailed();
+    if (detailed.length === 0) return null;
+    const w = Math.max(1, this.canvas.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 1920));
+    const h = Math.max(1, this.canvas.clientHeight || (typeof window !== 'undefined' ? window.innerHeight : 1080));
+    this.camera.quaternion.set(
+      this.flight.orientation[0],
+      this.flight.orientation[1],
+      this.flight.orientation[2],
+      this.flight.orientation[3],
+    );
+    this.camera.position.set(0, 0, 0);
+    this.camera.updateMatrixWorld();
+    this.camera.updateProjectionMatrix();
+    this.tmpViewProj.multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse);
+    const camPos = this.flight.position;
+    let best: { item: AppState['inspection']; score: number } | null = null;
+    const seen = new Set<string>();
+    for (const sample of detailed) {
+      if (sample.worldPos === undefined || seen.has(sample.id)) continue;
+      seen.add(sample.id);
+      const entry = FULL_CODEX_BY_ID.get(sample.id);
+      if (!entry) continue;
+      if (sample.distance > Math.min(entry.scanRadius * 1.35, 160)) continue;
+      const proj = projectWorldToScreen(sample.worldPos, camPos, this.tmpViewProj, w, h);
+      if (!proj.inFront) continue;
+      const distPx = Math.hypot(proj.screenX - w * 0.5, proj.screenY - h * 0.5);
+      if (distPx > 88) continue;
+      const score = distPx + sample.distance * 0.12;
+      if (!best || score < best.score) {
+        const rec = this.codex.getRecord(entry.id);
+        const trait = entry.summary.split(/[。；]/)[0]?.slice(0, 32) ?? '';
+        best = {
+          score,
+          item: {
+            kind: 'subject',
+            name: entry.label,
+            targetId: entry.id,
+            distance: sample.distance,
+            x: Math.max(0.08, Math.min(0.92, proj.screenX / w)),
+            y: Math.max(0.1, Math.min(0.88, proj.screenY / h)),
+            remote: false,
+            ...(trait ? { trait } : {}),
+            unlocked: rec !== undefined,
+            hasCloseup: rec?.photoKind === 'closeup',
+          },
+        };
+      }
+    }
+    return best?.item ?? null;
+  }
+
+  private captureSubjectCloseup(entryId: string): boolean {
+    const entry = FULL_CODEX_BY_ID.get(entryId);
+    if (!entry) return false;
+    let thumb: string | undefined;
+    if (!this.options.manual) {
+      this.renderer.render(this.scene, this.camera);
+      thumb = captureCanvasCloseupThumbnail(this.canvas) ?? undefined;
+    }
+    const res = this.codex.recordCloseup(
+      entry.id,
+      this.activeBody.name,
+      thumb,
+      this.buildCodexContext('closeup'),
+    );
+    if (!res) return false;
+    this.codexModal.syncBadge(true);
+    this.soundscape.playShutter();
+    if (!this.options.manual) {
+      this.showToast(
+        res.isNew
+          ? `精察特写 · 新收录「${res.entry.label}」与发现地坐标（按 U 回访）`
+          : `精察特写 · 已更新「${res.entry.label}」特写与发现地坐标`,
+      );
+    }
+    return true;
+  }
+
+  private beginRevisitPose(
+    bodyId: string,
+    rawPos: readonly [number, number, number],
+    rawFwd: readonly [number, number, number],
+    rawUp: readonly [number, number, number],
+    opts: {
+      readonly flightMode?: FlightMode;
+      readonly zoom?: number;
+      readonly fovDeg?: number;
+      readonly simTime?: number;
+      readonly sunElevationDeg?: number;
+      readonly weatherMode?: WeatherOverride;
+      readonly relief?: 'impacts/1' | 'impacts/2' | 'ice-rifts/1';
+      readonly titleToast: string;
+      readonly missingToast: string;
+    },
+  ): boolean {
+    this.cruise = null;
+    this.drive = false;
+    if (!this.setActiveBody(bodyId)) {
+      this.showToast(opts.missingToast);
+      return false;
+    }
+    this.activePreset = null;
+    const saved: Vec3 = [rawPos[0], rawPos[1], rawPos[2]];
+    const params = this.activeBody.terrain;
+    const position = params?.relief === 'impacts/2' && opts.relief !== 'impacts/2'
+      ? alignLegacyMoonView(saved, this.terrain, params)
+      : saved;
+    const nearSurface = this.activeBody.landable &&
+      surfaceCoordinates(this.terrain.shape, position).height < this.terrain.metadata.maxHeight;
+    // 先以 fly 安全驻留，待脚下精确叶子瓦片 ready 后再安全恢复步行/游泳/飞行并放行前景生态挂载
+    this.framing = nearSurface;
+    this.pendingRevisit = nearSurface;
+    this.pendingRevisitMode = nearSurface ? (opts.flightMode ?? null) : null;
+    this.flight.setPose(
+      position,
+      [rawFwd[0], rawFwd[1], rawFwd[2]],
+      [rawUp[0], rawUp[1], rawUp[2]],
+      'fly',
+    );
+    this.camera.zoom = this.magnification = opts.zoom ?? 1;
+    if (opts.fovDeg !== undefined) {
+      this.baseFov = opts.fovDeg;
+      this.camera.fov = opts.fovDeg;
+    }
+    this.camera.updateProjectionMatrix();
+    if (opts.weatherMode !== undefined) {
+      this.weatherLayer.setOverride(opts.weatherMode);
+    }
+    if (opts.simTime !== undefined) this.setPhotoTimeOffset(opts.simTime, 0);
+    else if (opts.sunElevationDeg !== undefined) this.setPhotoSunElevation(opts.sunElevationDeg);
+    this.showToast(opts.titleToast);
+    return true;
+  }
+
+  private revisitCodexRecord(rec: Readonly<CodexDiscoveryRecord>, label: string): void {
+    const region = this.world.neighborhood;
+    if (rec.firstSeed !== undefined && region && rec.firstSeed !== region.seed) {
+      this.showToast(`图鉴回访 · 该发现记录于种子 ${rec.firstSeed}（当前种子 ${region.seed}）`);
+      return;
+    }
+    if (!rec.firstBodyId || !rec.firstPosition || !rec.firstForward || !rec.firstUp) {
+      this.showToast(`图鉴回访 · 「${label}」暂无精确坐标记录`);
+      return;
+    }
+    this.beginRevisitPose(rec.firstBodyId, rec.firstPosition, rec.firstForward, rec.firstUp, {
+      ...(rec.firstFlightMode !== undefined ? { flightMode: rec.firstFlightMode } : {}),
+      zoom: rec.firstZoom ?? 1,
+      ...(rec.firstFovDeg !== undefined ? { fovDeg: rec.firstFovDeg } : {}),
+      ...(rec.firstSimTime !== undefined ? { simTime: rec.firstSimTime } : {}),
+      titleToast: `图鉴回访 · 已抵达「${label}」发现地`,
+      missingToast: `图鉴回访 · 无法解析天体 ${rec.firstBody}`,
+    });
+  }
+
   private inspect(forward:Vec3,sector:AppState['sector']):AppState['inspection'] {
+    const subject = this.inspectNearbySubject();
+    if (subject) return subject;
     // The current system takes over when a star switches from the sky
     // catalogue to a physical disc. The same hit drives both HUD and X.
     const local=this.sightline(forward,this.flight.snapshot().altitudeAboveGround,6)[0];
-    if(local) return {name:local.name,targetId:local.id,distance:local.distance,x:0.5,y:0.5,remote:false};
+    if(local) return {kind:'body',name:local.name,targetId:local.id,distance:local.distance,x:0.5,y:0.5,remote:false};
     const f=sector?.focus;
     if(!f || Math.hypot((f.x-0.5)*this.canvas.clientWidth,(f.y-0.5)*this.canvas.clientHeight)>9)return null;
-    return {name:f.name+'  '+f.kelvin+' K',targetId:f.id+':b',distance:f.distance,x:f.x,y:f.y,remote:true};
+    return {kind:'body',name:f.name+'  '+f.kelvin+' K',targetId:this.world.neighborhood?.defaultTargetFor(f.id) ?? (f.id+':b'),distance:f.distance,x:f.x,y:f.y,remote:true};
   }
 
   state(): AppState {
@@ -1651,6 +2205,9 @@ export class ExplorerApp {
       sight:this.sightline(fwd,location.height),
       activeBodyId: body.id,
       bodyName: body.name,
+      biomeLabel: this.planetEcology.root.visible && this.planetEcology.currentBiome !== null
+        ? BIOME_LABELS[this.planetEcology.currentBiome]
+        : null,
       landable: body.landable,
       landingRefusal: this.landingRefusal,
       sunElevationDeg: this.sunElevationDeg,
@@ -1868,6 +2425,7 @@ export class ExplorerApp {
     this.galaxyMap?.dispose();
     this.world.neighborhood?.cluster.dispose();
     this.parentGlobe.dispose();
+    this.approachGlobes.dispose();
     this.input.unbind(this.canvas);
     this.terrainLoad.dispose();
     for (const mesh of this.proxies.values()) {
@@ -1883,6 +2441,18 @@ export class ExplorerApp {
     if (this.pilotSnapTimer !== null) {
       window.clearTimeout(this.pilotSnapTimer);
       this.pilotSnapTimer = null;
+    }
+    if (this.solarPrefetchTimer !== null) {
+      window.clearTimeout(this.solarPrefetchTimer);
+      this.solarPrefetchTimer = null;
+    }
+    if (this.prewarmTimer !== null) {
+      window.clearTimeout(this.prewarmTimer);
+      this.prewarmTimer = null;
+    }
+    if (this.proxyPrewarmTimer !== null) {
+      window.clearTimeout(this.proxyPrewarmTimer);
+      this.proxyPrewarmTimer = null;
     }
     this.releaseEcologyPilot();
     this.scatter.dispose();
@@ -1904,6 +2474,11 @@ export class ExplorerApp {
     if (this.discoveryTimer !== null) { window.clearTimeout(this.discoveryTimer); this.discoveryTimer = null; }
     this.stars.dispose();
     this.lunarSky.dispose();
+    if (this.unlockAudioHandler !== null) {
+      this.canvas.removeEventListener('pointerdown', this.unlockAudioHandler);
+      window.removeEventListener('keydown', this.unlockAudioHandler);
+      this.unlockAudioHandler = null;
+    }
     this.renderer.dispose();
   }
   // ───────────────────────── 内部 ─────────────────────────
@@ -1918,7 +2493,7 @@ export class ExplorerApp {
    * 速度同时补偿行星公转和转动参考系的牵连速度。
    */
   private maybeSwitchBody(systemPos: Vec3): void {
-    const nextId = this.system.activeBodyAt(systemPos, this.simTime);
+    const nextId = this.system.activeBodyAt(systemPos, this.simTime, 'nearest', this.activeBodyId);
     if (nextId === this.activeBodyId) {
       if (this.debugBodyPin === this.activeBodyId) this.debugBodyPin = null;
       return;
@@ -1930,7 +2505,9 @@ export class ExplorerApp {
     const nextState = this.system.bodyStateAt(nextId, this.simTime);
 
     const motion = reframeMotion(this.flight,prevState,nextState,this.clockRate);
+    const msbT0 = performance.now();
     if(!this.setActiveBody(nextId)) throw Error('Unresolved reference frame '+nextId);
+    this.recordTransition('maybeSwitchBody', nextId, performance.now() - msbT0);
     this.flight.setMotion(motion);
     this.debugBodyPin = null;
     this.landingRefusal = null;
@@ -1950,6 +2527,7 @@ export class ExplorerApp {
       const sunDirFixed = normalize(quatRotate(inverse, sub(sunPos, origin)));
       this.planetaryRings.update(cameraPos, [0, 0, 0], active.radius, sunDirFixed, activeRingSpec, dt, {
         visibilityScale: 1,
+        stellarTint: [this.sun.color.r, this.sun.color.g, this.sun.color.b],
       });
       ringDrawn = true;
     }
@@ -1963,20 +2541,28 @@ export class ExplorerApp {
       ringNormal: Vec3;
       sunDirFixed: Vec3;
     } | null = null;
+    const activeParentId = this.resolveParentBody(active)?.id;
+    const starTint: readonly [number, number, number] = [this.sun.color.r, this.sun.color.g, this.sun.color.b];
+    const terrainReady = active.landable && this.tiles.rootsReady() && this.tiles.renderKeys().length > 0;
     for(const body of this.localBodies) {
       const mesh=this.proxies.get(body.id)!;
       const light=this.lights.get(body.id)!;
       mesh.visible=light.mesh.visible=false;
       mesh.scale.setScalar(0);
       const local=body.id===active.id;
-      if(!show || (local && body.landable && this.tiles.renderKeys().length>0)) continue;
+      if(!show || (local && terrainReady)) continue;
       const pos=local ? origin : this.system.bodyPositionAt(body.id,this.simTime);
       const center=sub(quatRotate(inverse,sub(pos,origin)),cameraPos);
       const dist=length(center);
       if(dist<=0 || (this.world.neighborhood && dist>=0.001*LY)) continue;
       const disc=apparentDisc(body.radius,dist,this.camera.far,this.focalPixels);
       mesh.position.set(...center).multiplyScalar(disc.depth/dist);
-      mesh.scale.setScalar(disc.scale);
+      const bodyShape = this.world.surfaces.get(body.id)?.shape;
+      if (bodyShape && bodyShape.kind === 'oblate') {
+        mesh.scale.set(disc.scale, disc.scale * (bodyShape.b / bodyShape.a), disc.scale);
+      } else {
+        mesh.scale.setScalar(disc.scale);
+      }
       if(local) mesh.quaternion.identity();
       else mesh.quaternion.set(...quatMultiply(inverse,this.system.bodyStateAt(body.id,this.simTime).fixedRotation));
       const stellar=body.kind==='star';
@@ -1987,8 +2573,12 @@ export class ExplorerApp {
       const fade=this.world.neighborhood ? localLightWeight(dist) : 1;
       const threshold=stellar ? 0.65 : 0.7+0.7*(1-this.contrast);
       mesh.visible=disc.pixels>=threshold && fade>0;
+      if (mesh.visible && body.landable && body.terrain && body.id !== activeParentId &&
+          (local || disc.pixels >= 4 || body.id === this.system.bodies[this.targetIndex]?.id)) {
+        this.approachGlobes.request(body, mesh);
+      }
       if(mesh.visible && mesh instanceof StellarDisc) mesh.updateDisc(disc.pixels,this.simTime);
-      else if(mesh.visible && !(mesh instanceof StellarDisc)) updatePlanetProxy(mesh,disc.pixels,this.simTime);
+      else if(mesh.visible && !(mesh instanceof StellarDisc)) updatePlanetProxy(mesh,disc.pixels,this.simTime,starTint);
       if (mesh.visible && body.kind === 'gasgiant') setRingShadow(mesh, local && ringDrawn);
       if (!ringDrawn && !local && mesh.visible) {
         const spec = resolveRingSpecForBody(body);
@@ -2034,6 +2624,7 @@ export class ExplorerApp {
             renderCenter: bestProxyRing.renderCenter,
             apparentScale: bestProxyRing.apparentScale,
             visibilityScale: show ? 1 : 0,
+            stellarTint: [this.sun.color.r, this.sun.color.g, this.sun.color.b],
           },
         );
       } else {
@@ -2097,8 +2688,12 @@ export class ExplorerApp {
       this.clockRate=0;
     }
 
+    const tickT0 = performance.now();
+    let tileUpdateMs = 0;
+    let renderMs = 0;
     const keys = this.input.consume(dt);
-    const merged: FlightIntent = { ...EMPTY_INTENT, ...keys, ...this.inputOverride };
+    const { mouseYawRad, mousePitchRad, ...flightKeys } = keys;
+    const merged: FlightIntent = { ...EMPTY_INTENT, ...flightKeys, ...this.inputOverride };
     if(this.camera.zoom!==this.magnification){
       const ratio=Math.exp(-dt*14);
       this.camera.zoom=this.magnification+(this.camera.zoom-this.magnification)*ratio;
@@ -2111,13 +2706,31 @@ export class ExplorerApp {
     delete this.inputOverride.jump;
     delete this.inputOverride.descendPressed;
 
-    if (merged.forward || merged.right || merged.up || merged.toggleMode || merged.jump || merged.pitchRate || merged.yawRate) {
+    const hadActiveCruise = this.cruise !== null && this.cruise !== '抵达';
+    // 巡航期间过滤极轻微的鼠标抖动（~6 px），避免手部轻颤误退 P 巡航
+    const keyboardYaw = (merged.yawRate - mouseYawRad / Math.max(dt, 1e-4) / this.camera.zoom);
+    const keyboardPitch = (merged.pitchRate - mousePitchRad / Math.max(dt, 1e-4) / this.camera.zoom);
+    const mouseLookIntent = Math.hypot(mouseYawRad, mousePitchRad);
+    const hasSignificantLook = hadActiveCruise
+      ? (Math.abs(keyboardYaw) > 1e-4 || Math.abs(keyboardPitch) > 1e-4 || mouseLookIntent >= 0.024)
+      : (merged.pitchRate !== 0 || merged.yawRate !== 0);
+    if (merged.forward || merged.right || merged.up || merged.toggleMode || merged.jump || hasSignificantLook) {
+      if (merged.toggleMode && this.flight.mode === 'fly' && !hadActiveCruise && !this.framing && !this.options.manual) {
+        this.showToast('向下贴近地表将自动着陆（步行/水中按 F 起飞）');
+      }
       this.framing = false;
+      this.pendingRevisit = false;
+      this.pendingRevisitMode = null;
       this.activePreset = null;
       this.cruise=null;
     }
     if (!this.framing) this.flight.update(dt,merged,this.guidance()??this.manualDrive(merged),
       this.clusterBoundaryVelocityConstraint());
+    if (!this.options.manual) {
+      if (this.prevCruisePhase !== '抵达' && this.cruise === '抵达') this.soundscape.playArrival();
+      this.prevCruisePhase = this.cruise;
+      if (merged.jump && this.prevFlightMode === 'walk' && this.prevGrounded) this.soundscape.playJump();
+    }
 
     // ── 跨天体切换 ───────────────────────────────────────
     const systemPos = this.systemPositionAt(this.simTime);
@@ -2163,8 +2776,43 @@ export class ExplorerApp {
       : farBase;
     this.camera.aspect = this.canvas.width / Math.max(1, this.canvas.height);
     if (landable) {
+      const tuT0 = performance.now();
       this.tiles.update(this.lodCamera(initial.position));
-      if (this.framing && this.tiles.stats().complete) {
+      tileUpdateMs = performance.now() - tuT0;
+      if (this.framing && this.pendingRevisit) {
+        const { dir, height } = surfaceCoordinates(this.terrain.shape, initial.position);
+        const localGround = this.samplers.get(body.id)!.heightAt(dir);
+        // 仅等待脚下精确叶子瓦片与根瓦片就绪，既杜绝穿地/浮空又显著缩短前景生态恢复等待
+        if (localGround.ready === true && this.tiles.rootsReady() && this.tiles.renderKeys().length > 0) {
+          const targetMode = resolveRevisitFlightMode({
+            savedMode: this.pendingRevisitMode,
+            landable: body.landable,
+            eyeHeight: this.flight.config.eyeHeight,
+            agl: height - localGround.height,
+            groundHeight: localGround.height,
+            eyeAltitude: height,
+            seaLevel: this.flight.config.seaLevel,
+          });
+          this.framing = false;
+          this.pendingRevisit = false;
+          this.pendingRevisitMode = null;
+          const savedFwd = quatRotate(initial.orientation, [0, 0, -1]);
+          const savedUp = quatRotate(initial.orientation, [0, 1, 0]);
+          if (targetMode === 'walk') {
+            const agl = height - localGround.height;
+            const pos = agl < this.flight.config.eyeHeight || Math.abs(agl - this.flight.config.eyeHeight) <= 1.25
+              ? surfacePoint(this.terrain.shape, dir, localGround.height + this.flight.config.eyeHeight)
+              : initial.position;
+            this.flight.setPose(pos, savedFwd, savedUp, 'walk');
+            this.flight.update(1 / 60, EMPTY_INTENT);
+          } else if (targetMode === 'swim') {
+            this.flight.setPose(initial.position, savedFwd, savedUp, 'swim');
+            this.flight.refreshGround();
+          } else {
+            this.flight.refreshGround();
+          }
+        }
+      } else if (this.framing && this.tiles.stats().complete) {
         this.framing = false;
         // Resolve against the settled triangles. This path is exclusive to fixed presets.
         const {dir} = surfaceCoordinates(this.terrain.shape,initial.position);
@@ -2198,17 +2846,44 @@ export class ExplorerApp {
     this.sunShadow.update([
       foot[0] - cameraPos[0], foot[1] - cameraPos[1], foot[2] - cameraPos[2],
     ], sunDir, initial.altitudeAboveGround);
-    // 地表夜间太阳落入地平线以下时平滑衰减直射光强，避免阳光从地下穿透星壳照亮夜间树木/建筑（高空轨道保持完整光照以照亮昼半球）
+    // 地表夜间太阳落入地平线以下时平滑衰减直射光强，叠加真实日食/母星掩星本影系数
     const sunVisT = Math.max(0, Math.min(1, (this.sunElevationDeg + 2.5) / 6.5));
     const sunVisSmooth = sunVisT * sunVisT * (3 - 2 * sunVisT);
     const nearSurfaceAtten = landable ? 1 - Math.max(0, Math.min(1, (initial.altitudeAboveGround - 12000) / 38000)) : 0;
+    let eclipseFactor = 1;
+    if (this.options.features.sun && this.system.bodies.length > 1) {
+      const starPos = this.system.bodyPositionAt(this.system.star.id, this.simTime);
+      const occluders: EclipseOccluder[] = [];
+      for (const other of this.system.bodies) {
+        if (other.id === body.id || other.id === this.system.star.id) continue;
+        occluders.push({ position: this.system.bodyPositionAt(other.id, this.simTime), radius: other.radius });
+      }
+      const eclipse = computeEclipse(systemPos, starPos, this.system.star.radius, occluders, feetDir);
+      eclipseFactor = eclipse.factor;
+      if (eclipse.sunAboveHorizon && landable && !this.options.manual && this.lastEclipseAnnounced !== body.id) {
+        if (eclipse.kind === 'total') {
+          this.lastEclipseAnnounced = body.id;
+          this.announceDiscovery('eclipse:' + body.id, '天象奇观 · 日全食（正在进入天体本影）');
+        } else if (eclipse.kind === 'annular') {
+          this.lastEclipseAnnounced = body.id;
+          this.announceDiscovery('eclipse:' + body.id + ':annular', '天象奇观 · 日环食（日轮外缘仍清晰可见）');
+        }
+      } else if (eclipse.kind === 'none' && this.lastEclipseAnnounced === body.id) {
+        this.lastEclipseAnnounced = '';
+      }
+    }
     this.sun.intensity = this.options.features.sun
-      ? SUN_IRRADIANCE * (1 - nearSurfaceAtten * (1 - sunVisSmooth))
+      ? SUN_IRRADIANCE * (1 - nearSurfaceAtten * (1 - sunVisSmooth)) * eclipseFactor
       : 0.0;
+    if (landable && body.atmosphere) {
+      this.atmosphere.sunIntensity.value = body.atmosphere.sunIntensity * eclipseFactor;
+    }
+    const shadowT = Math.max(0, Math.min(1, (initial.altitudeAboveGround - 6500) / 3000));
+    const shadowFade = 1 - shadowT * shadowT * (3 - 2 * shadowT);
     const needShadowPass = this.options.features.sun && this.options.features.shadows
-      && landable && !submerged && initial.altitudeAboveGround < 9000 && sunVisSmooth > 0.01;
+      && landable && !submerged && shadowFade > 0.005 && sunVisSmooth > 0.01;
     this.sunShadow.light.shadow.autoUpdate = needShadowPass;
-    this.sunShadow.light.shadow.intensity = needShadowPass ? 1 : 0;
+    this.sunShadow.light.shadow.intensity = needShadowPass ? shadowFade : 0;
     if (!needShadowPass) this.sunShadow.light.shadow.needsUpdate = false;
     this.contrast=body.atmosphere && this.options.features.sky && landable
       ? skyContrast(this.sunElevationDeg,initial.groundHeight+initial.altitudeAboveGround,body.atmosphere.scaleHeight) : 1;
@@ -2230,10 +2905,27 @@ export class ExplorerApp {
             this.activeRuntime.seed, this.flight.snapshot().groundKey, d => sampler.heightAt(d).height);
         }
       }
-      this.sky.visible = submerged || (this.options.features.sky && !!body.atmosphere);
+      const tilesReadyForSky = this.tiles.rootsReady() && this.tiles.renderKeys().length > 0;
+      this.sky.visible = submerged || (tilesReadyForSky && this.options.features.sky && !!body.atmosphere);
       this.sky.scale.setScalar(this.camera.far*0.67);
-      this.atmosphere.clouds.enabled.value=this.options.features.clouds &&
-        (!body.surfaceStyle || body.surfaceStyle==='temperate') ? 1 : 0;
+      const isTemperateClouds = !body.surfaceStyle || body.surfaceStyle === 'temperate';
+      const hasAlienClouds = !!body.atmosphere && (
+        body.surfaceStyle === 'volcanic' || body.surfaceStyle === 'martian' || body.surfaceStyle === 'ice'
+      );
+      this.atmosphere.clouds.enabled.value = this.options.features.clouds && (isTemperateClouds || hasAlienClouds) ? 1 : 0;
+      if (isTemperateClouds) {
+        this.atmosphere.clouds.densityScale.value = 1;
+        this.atmosphere.clouds.cloudTint.value.setRGB(1, 1, 1);
+      } else if (body.surfaceStyle === 'volcanic') {
+        this.atmosphere.clouds.densityScale.value = 0.30;
+        this.atmosphere.clouds.cloudTint.value.setHex(0xd8a892);
+      } else if (body.surfaceStyle === 'martian') {
+        this.atmosphere.clouds.densityScale.value = 0.28;
+        this.atmosphere.clouds.cloudTint.value.setHex(0xe8b896);
+      } else if (body.surfaceStyle === 'ice') {
+        this.atmosphere.clouds.densityScale.value = 0.18;
+        this.atmosphere.clouds.cloudTint.value.setHex(0xcceeff);
+      }
       updateAtmosphere(this.atmosphere, cameraPos, sunDir, this.simTime);
 
     } else {
@@ -2242,7 +2934,7 @@ export class ExplorerApp {
 
     this.lunarSky.mesh.visible = false;
     let planetshine = ZERO_PLANETSHINE;
-    if (landable && body.surfaceStyle === 'lunar') {
+    if (landable && (body.surfaceStyle === 'lunar' || body.surfaceStyle === 'ice')) {
       const parent = this.resolveParentBody(body);
       if (parent) {
         const invRot = quatConjugate(frames.fixed.rotationInParent);
@@ -2261,9 +2953,11 @@ export class ExplorerApp {
         });
       }
       if (!parent) planetshine = { ...ZERO_PLANETSHINE, sunDirection: sunDir };
-      this.materials.setPlanetshine(planetshine);
-      if (this.options.features.sky && !submerged) {
-        this.lunarSky.update(feetDir, planetshine, initial.altitudeAboveGround, this.camera.far);
+      if (body.surfaceStyle === 'lunar') {
+        this.materials.setPlanetshine(planetshine);
+        if (this.options.features.sky && !submerged) {
+          this.lunarSky.update(feetDir, planetshine, initial.altitudeAboveGround, this.camera.far);
+        }
       }
     }
 
@@ -2306,9 +3000,13 @@ export class ExplorerApp {
         shape: this.terrain.shape,
         seaLevel: this.terrain.seaLevel,
         groundKey: snapNow.groundKey,
+        tileRevision: this.tiles.revision,
         speed: speedMag,
         densityScale: this.ecologyDensityScale,
+        bodySeed: this.activeRuntime.seed,
+        stellarKelvin: this.world.neighborhood?.current.kelvin ?? 5778,
         heightAt: (d: Vec3) => this.samplers.get(this.streamingBodyId)!.heightAt(d).height,
+        ruleHeightAt: (d: Vec3) => this.terrain.sampleHeight(d, 0),
         climateAt: (d: Vec3, h: number) => this.terrain.sampleClimate(d, h),
         woodlandAt: (d: Vec3) => woodland(d, equatorialRadius(this.terrain.shape)),
         ...(exclCenter !== undefined ? { exclusionCenter: exclCenter, exclusionRadius: 115 } : {}),
@@ -2326,7 +3024,11 @@ export class ExplorerApp {
     }
     if (scatterVisible) {
       const t0 = performance.now();
-      const useEcoTreeTakeover = this.planetEcology.root.visible && this.planetEcology.currentBiome !== 'arid-desert';
+      const useEcoTreeTakeover = this.planetEcology.root.visible && this.planetEcology.currentBiome !== 'arid-desert' && this.planetEcology.hasReadyTrees();
+      if (useEcoTreeTakeover !== this.prevEcoReadyTrees) {
+        this.prevEcoReadyTrees = useEcoTreeTakeover;
+        this.scatter.invalidate();
+      }
       this.scatter.update(cameraPos, {
         tiles:this.tiles, focalPixels:this.focalPixels,
         frustum:this.lodCamera(cameraPos).frustum,
@@ -2356,6 +3058,8 @@ export class ExplorerApp {
       feetDir,
       sunDir,
       this.wallClock,
+      quatRotate(this.flight.orientation, [0, 0, -1]),
+      cameraPos,
     );
     this.marineLife.update(
       cameraPos,
@@ -2395,9 +3099,11 @@ export class ExplorerApp {
         style: body.surfaceStyle ?? 'temperate',
         seaLevel: this.flight.config.seaLevel !== undefined ? this.terrain.seaLevel : null,
         groundKey: snapNow.groundKey,
+        tileRevision: this.tiles.revision,
         speed: speedMag,
         densityScale: this.ecologyDensityScale,
         heightAt: (d: Vec3) => this.samplers.get(this.streamingBodyId)!.heightAt(d).height,
+        ruleHeightAt: (d: Vec3) => this.terrain.sampleHeight(d, 0),
         climateAt: (d: Vec3, h: number) => this.terrain.sampleClimate(d, h),
         ...(exclCenter !== undefined ? { exclusionCenter: exclCenter, exclusionRadius: 115 } : {}),
       });
@@ -2425,15 +3131,16 @@ export class ExplorerApp {
         : undefined,
     );
 
-    // WILD-02：非温带异星（volcanic / ice / martian）地貌 + 异星植物高模。
-    // 月球/岩质卫星（lunar）保持纯粹沉静的宇宙月貌（避免违和的棕褐贴片陨坑与黑紫尖刺）。
+    // WILD-02：非温带异星（volcanic / ice / martian）以及支持低重力异星植物群系的程序化岩质卫星（单一真相源与图鉴引导一致）。
     const style = body.surfaceStyle;
-    const isAlienStyle = style === 'volcanic' || style === 'ice' || style === 'martian';
+    const isBioLunarMoon = supportsBioLunarFlora(body);
+    const isAlienStyle = style === 'volcanic' || style === 'ice' || style === 'martian' || isBioLunarMoon;
     if (landable && isAlienStyle && !this.options.manual && wildStreaming && !this.framing) {
       this.alienWorld.update(cameraPos, snapNow.altitudeAboveGround, {
         style: style as AlienSurfaceStyle,
         shape: this.terrain.shape,
         groundKey: snapNow.groundKey,
+        tileRevision: this.tiles.revision,
         speed: speedMag,
         densityScale: this.ecologyDensityScale,
         allowFlora: !body.id.startsWith('sol:'),
@@ -2464,11 +3171,32 @@ export class ExplorerApp {
       this.announceDiscovery('ocean:' + body.id, '潜入深海 · 荧光水母与鱼群');
     }
 
+    // 带星环母星的卫星着陆时，一次性轻提示引导玩家观环留地平线并存入手账
+    if (
+      !this.options.manual &&
+      !this.photoMode.isActive &&
+      snapNow.mode === 'walk' &&
+      snapNow.grounded &&
+      body.parentId &&
+      !this.ringHintBodies.has(body.id) &&
+      (typeof document === 'undefined' || !document.body.hasAttribute('data-immersive'))
+    ) {
+      const parent = this.resolveParentBody(body);
+      if (parent && parent.kind === 'gasgiant' && resolveRingSpecForBody(parent) !== null) {
+        this.ringHintBodies.add(body.id);
+        this.showToast(
+          body.surfaceStyle === 'ice'
+            ? '冰面着陆 · 按 M 选母星后按 G 抬头看星环，按 H 保留地平线，按 O 存入手账'
+            : '卫星着陆 · 按 M 选母星后按 G 抬头看星环，按 H 保留地平线，按 O 存入手账',
+        );
+      }
+    }
+
     // 万物有灵图鉴：每 15 帧低频检测一次靠近视野/周边的已渲染物种，自动收录解锁
     if (!this.options.manual && this.options.ecologyPilot && !this.framing && this.frame % 15 === 0) {
       const samples = this.gatherNearbySpecies();
       if (samples.length > 0) {
-        const added = this.codex.observe(samples, body.name, 'proximity');
+        const added = this.codex.observe(samples, body.name, 'proximity', undefined, this.buildCodexContext('ambient'));
         if (added.length > 0) {
           const snap = this.codex.snapshot();
           this.codexModal.syncBadge(true);
@@ -2480,12 +3208,11 @@ export class ExplorerApp {
       }
     }
 
-    // Route 3：动态局部气象粒子 + 程序化宇宙/大气音景 + 高速飞行动态视场角反馈
+    // Route 3：动态局部气象粒子 + 程序化宇宙/大气音景 + 高速飞行动态视场角反馈 + 再入大气辉光
     const atmo = body.atmosphere;
     const airDensity = atmo ? Math.exp(-Math.max(0, snapNow.altitudeAboveGround) / Math.max(1000, atmo.scaleHeight)) : 0;
-    const camDirNow = normalize(cameraPos);
-    const camHNow = landable ? this.samplers.get(this.streamingBodyId)!.heightAt(camDirNow).height : 0;
-    const camCliNow = landable ? this.terrain.sampleClimate(camDirNow, camHNow) : { temperature: 0.5, moisture: 0.5 };
+    const camHNow = landable ? this.samplers.get(this.streamingBodyId)!.heightAt(feetDir).height : 0;
+    const camCliNow = landable ? this.terrain.sampleClimate(feetDir, camHNow) : { temperature: 0.5, moisture: 0.5 };
     this.weatherLayer.update(cameraPos, dt, {
       style: body.surfaceStyle ?? 'temperate',
       altitudeAboveGround: snapNow.altitudeAboveGround,
@@ -2495,9 +3222,18 @@ export class ExplorerApp {
       moisture: camCliNow.moisture,
       heightAboveSea: camHNow - this.terrain.seaLevel,
       sunElevationDeg: this.sunElevationDeg,
+      upDir: feetDir,
       enabled: landable && !this.options.manual && this.options.ecologyPilot && !this.framing,
     });
+    const reentryIntensity =
+      !this.options.manual && !this.photoMode.isActive && !submerged
+        ? Math.max(0, Math.min(1, (speedMag * airDensity - 450) / 1400))
+        : 0;
+    if (this.reentryGlowEl) {
+      this.reentryGlowEl.style.setProperty('--reentry', reentryIntensity.toFixed(3));
+    }
     const isBoost = speedMag > 1200 || this.drive;
+    const ringAct = this.planetaryRings.diagnostics().particleActivation;
     this.soundscape.update({
       speed: speedMag,
       airDensity,
@@ -2506,7 +3242,56 @@ export class ExplorerApp {
       boost: isBoost,
       weather: this.weatherLayer.kind,
       surfaceStyle: body.surfaceStyle,
+      inRings: ringAct,
+      reentry: reentryIntensity,
+      biome: this.planetEcology.currentBiome,
+      eyeDepth: eyeDepthNow,
+      sunElevationDeg: this.sunElevationDeg,
     });
+    if (!this.options.manual) {
+      // 脚步 / 落地 / 入水 / 稀疏自然点缀音效
+      const vertSpeedNow = dot(this.flight.velocity, feetDir);
+      if (!this.prevSubmerged && submerged) this.soundscape.playSplash(true);
+      else if (this.prevSubmerged && !submerged && this.prevFlightMode === 'swim') this.soundscape.playSplash(false);
+      if (!this.prevGrounded && snapNow.grounded && snapNow.mode === 'walk' && this.prevVerticalSpeed < -1.5) {
+        this.soundscape.playLand(this.prevVerticalSpeed);
+      }
+      if (snapNow.mode === 'walk' && snapNow.grounded && speedMag > 0.35) {
+        this.stridePhase += dt * (speedMag > 4.5 ? 2.7 : 1.7);
+        const stepHalf = Math.floor(this.stridePhase);
+        if (stepHalf !== this.lastStepHalf) {
+          this.lastStepHalf = stepHalf;
+          const b = this.planetEcology.currentBiome;
+          const surf = snapNow.water && snapNow.water.depth > 0.05
+            ? 'water'
+            : body.surfaceStyle === 'ice'
+              ? 'snow'
+              : b === 'arid-desert' || body.surfaceStyle === 'martian'
+                ? 'sand'
+                : b === 'rocky-shore' || body.surfaceStyle === 'lunar' || body.surfaceStyle === 'volcanic' || body.surfaceStyle === 'basalt'
+                  ? 'rock'
+                  : 'grass';
+          this.soundscape.playFootstep(surf);
+        }
+      }
+      if (this.options.ecologyPilot && !this.framing) {
+        this.ambientCueTimer -= Math.max(0, Math.min(dt, 0.1));
+        if (this.ambientCueTimer <= 0) {
+          this.ambientCueTimer = 9 + Math.random() * 14;
+          const b = this.planetEcology.currentBiome;
+          if (submerged && eyeDepthNow > 8) this.soundscape.playAmbientCue('whale');
+          else if (!submerged && (b === 'rocky-shore' || b === 'tropical-coast') && this.sunElevationDeg > 0) {
+            this.soundscape.playAmbientCue('gull');
+          } else if (!submerged && (b === 'flower-meadow' || b === 'broadleaf-woodland') && this.sunElevationDeg < 6) {
+            this.soundscape.playAmbientCue('cricket');
+          }
+        }
+      }
+      this.prevFlightMode = snapNow.mode;
+      this.prevGrounded = snapNow.grounded;
+      this.prevVerticalSpeed = vertSpeedNow;
+      this.prevSubmerged = submerged;
+    }
     if (!this.options.manual && !this.photoMode.isActive) {
       const fovKick = this.drive ? 8.5 : Math.min(6.5, Math.max(0, Math.log10(1 + speedMag) - 2.6) * 2.4);
       const targetFov = this.baseFov + fovKick;
@@ -2523,7 +3308,6 @@ export class ExplorerApp {
     }
     this.stars.setObserver?.(observer,dt);
     this.updateProxies(cameraPos, frames.fixed.rotationInParent, this.clockRate === 0 ? 0 : dt);
-    this.scannerOverlay.update(performance.now());
 
     this.stars.setDistance(this.camera.far * 0.98);
     this.camera.updateProjectionMatrix();
@@ -2533,20 +3317,70 @@ export class ExplorerApp {
       this.flight.orientation[2],
       this.flight.orientation[3],
     );
+    // 仅渲染端微表现（不修改 flight.position / flight.orientation）：步行微起伏与飞行转向微侧倾
+    this.camera.position.set(0, 0, 0);
+    if (!this.options.manual && !this.photoMode.isActive && !this.framing) {
+      if (snapNow.mode === 'walk' && snapNow.grounded && speedMag > 0.35) {
+        const bob = Math.sin(this.stridePhase * Math.PI) * 0.018 * Math.min(1, speedMag / 2.2);
+        this.camera.position.set(feetDir[0] * bob, feetDir[1] * bob, feetDir[2] * bob);
+        this.visualBankRad *= Math.exp(-dt * 10);
+      } else if (snapNow.mode === 'fly') {
+        const targetBank = Math.max(-0.035, Math.min(0.035, (merged.yawRate * 0.03 - merged.right * 0.018)));
+        this.visualBankRad += (targetBank - this.visualBankRad) * Math.min(1, dt * 6);
+        if (Math.abs(this.visualBankRad) > 1e-4) {
+          this.camera.rotateZ(this.visualBankRad);
+        }
+      } else {
+        this.visualBankRad *= Math.exp(-dt * 10);
+      }
+    } else {
+      this.visualBankRad = 0;
+    }
+
+    // Y 键扫描脉冲持续期间实时重投影 3D 方位微标，确保标签始终锁在目标上
+    const scanNowMs = performance.now();
+    if (this.scannerOverlay.isActive) {
+      this.scannerOverlay.updateMarkers(
+        this.projectScanMarkers(this.gatherNearbySpeciesDetailed()),
+        scanNowMs,
+      );
+    } else {
+      this.scannerOverlay.update(scanNowMs);
+    }
 
     const showTerrain = landable && this.options.features.terrain;
     this.activeRuntime.placeTiles(cameraPos, showTerrain, !submerged && this.flight.config.seaLevel !== undefined);
 
     if (render) {
+      const renT0 = performance.now();
       this.renderer.render(this.scene, this.camera);
+      renderMs = performance.now() - renT0;
+      if (this.pendingFirstDrawBodyId === this.activeBodyId && landable && this.tiles.rootsReady() && this.tiles.renderKeys().length > 0) {
+        this.recordTransition('firstTerrainDraw', this.activeBodyId, renderMs, `tiles=${this.tiles.renderKeys().length}`);
+        this.pendingFirstDrawBodyId = null;
+      }
+      const totalTickMs = performance.now() - tickT0;
+      if (totalTickMs >= 80) {
+        if (this.longFrames.length >= 64) this.longFrames.shift();
+        this.longFrames.push({
+          frame: this.frame,
+          bodyId: this.activeBodyId,
+          agl: Math.round(snapNow.altitudeAboveGround),
+          cruise: this.cruise,
+          totalMs: Math.round(totalTickMs * 10) / 10,
+          tileUpdateMs: Math.round(tileUpdateMs * 10) / 10,
+          scatterMs: Math.round(this.scatterMs * 10) / 10,
+          renderMs: Math.round(renderMs * 10) / 10,
+        });
+      }
       const info = this.renderer.info;
       this.lastDrawCalls = info.render.drawCalls;
       this.lastTriangles = info.render.triangles;
-      if (this.frame - this.lastGpuQueryFrame >= 30) {
+      if (this.backend.timestampQuery && !this.disposed && this.frame - this.lastGpuQueryFrame >= 30) {
         this.lastGpuQueryFrame = this.frame;
         void this.renderer.resolveTimestampsAsync('render').then(() => {
-          this.gpuFrameMs = this.renderer.info.render.timestamp;
-        });
+          if (!this.disposed) this.gpuFrameMs = this.renderer.info.render.timestamp;
+        }).catch(() => undefined);
       }
     }
     if (this.frame % 6 === 0 || this.frame === 1 || (render && this.options.manual)) {
@@ -2563,12 +3397,43 @@ export class ExplorerApp {
     if (this.frameTimeCount < FRAME_WINDOW) this.frameTimeCount++;
   }
 
+  private computePixelRatio(): number {
+    const baseDpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+    if (this.qualityTier === 'low') return Math.min(1, baseDpr * 0.75);
+    if (this.qualityTier === 'high') return baseDpr;
+    if (this.qualityTier === 'medium') return Math.min(1.5, baseDpr);
+    return this.options.pixelRatio;
+  }
+
+  private syncScannerSafeInsets(): void {
+    if (typeof document === 'undefined' || typeof window === 'undefined') return;
+    let topPx = 156;
+    let bottomPx = 124;
+    const vh = Math.max(1, this.canvas.clientHeight || window.innerHeight);
+    for (const sel of ['nav', '#target']) {
+      const el = document.querySelector<HTMLElement>(sel);
+      if (el && el.offsetParent !== null) {
+        const r = el.getBoundingClientRect();
+        if (r.height > 0) topPx = Math.max(topPx, Math.ceil(r.bottom) + 32);
+      }
+    }
+    const footer = document.getElementById('flight-footer');
+    if (footer) {
+      const r = footer.getBoundingClientRect();
+      if (r.height > 0 && r.top < vh) {
+        bottomPx = Math.max(bottomPx, Math.ceil(vh - r.top) + 34);
+      }
+    }
+    this.scannerOverlay.setSafeInsets({ topPx, bottomPx, leftPx: 30, rightPx: 204 });
+  }
+
   private resize(): void {
     const w = Math.max(1, this.canvas.clientWidth || window.innerWidth);
     const h = Math.max(1, this.canvas.clientHeight || window.innerHeight);
-    this.renderer.setPixelRatio(this.options.pixelRatio);
+    this.renderer.setPixelRatio(this.computePixelRatio());
     this.renderer.setSize(w, h, false);
     this.scannerOverlay.setViewport(w, h);
+    this.syncScannerSafeInsets();
   }
 
   private readonly onResize = (): void => this.resize();
@@ -2583,6 +3448,7 @@ export class ExplorerApp {
       ...this.planetEcology.nearbySpecies(camPos),
       ...this.coralReef.nearbySpecies(camPos),
       ...this.landmark.nearbySpecies(camPos),
+      ...(this.pilot?.nearbySpecies(camPos) ?? []),
     ];
   }
 
@@ -2644,45 +3510,29 @@ export class ExplorerApp {
   }
 
   private applyQualityTier(quality: QualityTier): void {
-    const baseDpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
-    const ratio = quality === 'low' ? Math.min(1, baseDpr * 0.75) : quality === 'high' ? baseDpr : Math.min(1.5, baseDpr);
-    this.renderer.setPixelRatio(ratio);
-    const w = Math.max(1, this.canvas.clientWidth || (typeof window !== 'undefined' ? window.innerWidth : 1920));
-    const h = Math.max(1, this.canvas.clientHeight || (typeof window !== 'undefined' ? window.innerHeight : 1080));
-    this.renderer.setSize(w, h, false);
+    this.qualityTier = quality;
+    const splitPx = this.effectiveSplitThresholdPx();
+    for (const rt of this.runtimes.values()) rt.tiles.setSplitThresholdPx(splitPx);
+    this.resize();
   }
 
   private teleportToBookmark(bm: ExplorerBookmark): void {
-    this.cruise = null;
-    this.drive = false;
-    if (this.setActiveBody(bm.bodyId)) {
-      this.activePreset = null;
-      const saved: Vec3 = [...bm.position];
-      const params = this.activeBody.terrain;
-      const position = params?.relief === 'impacts/2' && bm.relief !== 'impacts/2'
-        ? alignLegacyMoonView(saved, this.terrain, params)
-        : saved;
-      this.framing = this.activeBody.landable &&
-        surfaceCoordinates(this.terrain.shape, position).height < this.terrain.metadata.maxHeight;
-      this.flight.setPose(
-        position,
-        [bm.forward[0], bm.forward[1], bm.forward[2]],
-        [bm.up[0], bm.up[1], bm.up[2]],
-        'fly',
-      );
-      this.camera.zoom = this.magnification = bm.zoom ?? 1;
-      this.baseFov = bm.fovDeg;
-      this.camera.fov = bm.fovDeg;
-      this.camera.updateProjectionMatrix();
-      this.weatherLayer.setOverride(bm.weatherMode);
-      // Solar elevation alone cannot distinguish dawn from dusk, or
-      // reconstruct a satellite's phase and the background star field.
-      if (bm.simTime !== undefined) this.setPhotoTimeOffset(bm.simTime, 0);
-      else this.setPhotoSunElevation(bm.sunElevationDeg);
-      this.showToast(`探索手账 · 已抵达「${bm.title}」`);
-    } else {
-      this.showToast(`探索手账 · 无法解析天体 ${bm.bodyName}`);
+    const region = this.world.neighborhood;
+    if (bm.observation?.seed !== undefined && region && bm.observation.seed !== region.seed) {
+      this.showToast(`探索手账 · 该记录属于种子 ${bm.observation.seed}（当前种子 ${region.seed}），无法直接回访`);
+      return;
     }
+    this.beginRevisitPose(bm.bodyId, bm.position, bm.forward, bm.up, {
+      ...(bm.flightMode !== undefined ? { flightMode: bm.flightMode } : {}),
+      zoom: bm.zoom ?? 1,
+      fovDeg: bm.fovDeg,
+      ...(bm.simTime !== undefined ? { simTime: bm.simTime } : {}),
+      sunElevationDeg: bm.sunElevationDeg,
+      weatherMode: bm.weatherMode,
+      ...(bm.relief !== undefined ? { relief: bm.relief } : {}),
+      titleToast: `探索手账 · 已抵达「${bm.title}」`,
+      missingToast: `探索手账 · 无法解析天体 ${bm.bodyName}`,
+    });
   }
 
   private setPhotoSunElevation(deg: number): void {
@@ -2718,38 +3568,145 @@ export class ExplorerApp {
     }, 3400);
   }
 
+  private loadDiscovered(): void {
+    try {
+      if (typeof localStorage === 'undefined') return;
+      const raw = localStorage.getItem('universe-explorer:discovered:v1');
+      if (!raw) return;
+      const arr = JSON.parse(raw) as unknown;
+      if (Array.isArray(arr)) {
+        for (const item of arr) if (typeof item === 'string') this.discovered.add(item);
+      }
+    } catch {
+      // 隐私模式或损坏数据安全忽略
+    }
+  }
+
+  private saveDiscovered(): void {
+    if (this.options.manual) return;
+    try {
+      if (typeof localStorage === 'undefined') return;
+      localStorage.setItem('universe-explorer:discovered:v1', JSON.stringify([...this.discovered]));
+    } catch {
+      // 配额满或无权限时静默忽略
+    }
+  }
+
+  private collectVisitedStarIds(): ReadonlySet<string> {
+    const out = new Set<string>();
+    const region = this.world.neighborhood;
+    const cur = region?.current.id;
+    if (cur) out.add(cur);
+    for (const key of this.discovered) {
+      if (!key.startsWith('body:')) continue;
+      const id = key.slice(5);
+      const starId = region?.tryStarFor(id);
+      if (starId) out.add(starId);
+    }
+    return out;
+  }
+
+  private collectBookmarkedStarIds(): ReadonlySet<string> {
+    const out = new Set<string>();
+    for (const bm of this.bookmarkStore.list()) {
+      if (bm.starId) out.add(bm.starId);
+    }
+    return out;
+  }
+
+  private closeAllModalsExcept(keep: 'codex' | 'bookmark' | 'settings' | 'galaxy' | 'none'): void {
+    this.scannerOverlay.clear();
+    if (keep !== 'codex' && this.codexModal.isOpen) this.codexModal.close();
+    if (keep !== 'bookmark' && this.bookmarkModal.isOpen) this.bookmarkModal.close();
+    if (keep !== 'settings' && this.settingsModal.isOpen) this.settingsModal.close();
+    if (keep !== 'galaxy' && this.galaxyMap?.isOpen) this.galaxyMap.key('Escape');
+  }
+
   private announceDiscovery(key: string, label: string): void {
     if (this.discovered.has(key)) return;
     this.discovered.add(key);
+    this.saveDiscovered();
     this.showToast(label);
     this.soundscape.playDiscovery();
   }
 
   private readonly onDebugKey = (e: KeyboardEvent): void => {
     if (e.repeat || e.ctrlKey || e.metaKey || e.altKey || e.code==='F3') return;
-    if (e.target instanceof HTMLSelectElement) return;
+    if (
+      e.target instanceof HTMLSelectElement ||
+      e.target instanceof HTMLTextAreaElement ||
+      (e.target instanceof HTMLElement && e.target.isContentEditable)
+    ) return;
     if (e.target instanceof HTMLInputElement && e.code !== 'Escape') return;
-    if (e.code === 'F2' && !this.photoMode.isActive && !document.querySelector('dialog[open]')) {
+
+    // 拍照模式严格隔离：仅响应 O / Esc / H / Enter
+    if (this.photoMode.isActive) {
+      if (this.photoMode.key(e.code)) e.preventDefault();
+      return;
+    }
+
+    const anyModalOpen =
+      this.codexModal.isOpen ||
+      this.bookmarkModal.isOpen ||
+      this.settingsModal.isOpen ||
+      Boolean(this.galaxyMap?.isOpen);
+
+    if (e.code === 'F2' && !anyModalOpen) {
       e.preventDefault();
       document.body.toggleAttribute('data-immersive');
       return;
     }
-    if (this.codexModal.key(e.code)) {
+
+    // 顶层弹窗互斥切换（绝不叠弹窗）
+    if (e.code === 'KeyU') {
       e.preventDefault();
+      if (!this.codexModal.isOpen) this.closeAllModalsExcept('codex');
+      this.codexModal.toggle();
       return;
     }
-    if (e.code === 'Period' || (this.bookmarkModal.isOpen && e.code === 'Escape')) {
+    if (e.code === 'Period') {
       e.preventDefault();
-      if (e.code === 'Period') this.bookmarkModal.toggle();
-      else this.bookmarkModal.close();
+      if (!this.bookmarkModal.isOpen) this.closeAllModalsExcept('bookmark');
+      this.bookmarkModal.toggle();
       return;
     }
-    if (e.code === 'Comma' || (this.settingsModal.isOpen && e.code === 'Escape')) {
+    if (e.code === 'Comma') {
       e.preventDefault();
-      if (e.code === 'Comma') this.settingsModal.toggle();
-      else this.settingsModal.close();
+      if (!this.settingsModal.isOpen) this.closeAllModalsExcept('settings');
+      this.settingsModal.toggle();
       return;
     }
+    if (e.code === 'KeyK' && this.galaxyMap) {
+      e.preventDefault();
+      if (!this.galaxyMap.isOpen) this.closeAllModalsExcept('galaxy');
+      this.galaxyMap.key('KeyK');
+      return;
+    }
+
+    // 弹窗打开时严格隔离背景热键
+    if (this.codexModal.isOpen) {
+      if (this.codexModal.key(e.code)) e.preventDefault();
+      return;
+    }
+    if (this.bookmarkModal.isOpen) {
+      if (e.code === 'Escape') {
+        e.preventDefault();
+        this.bookmarkModal.close();
+      }
+      return;
+    }
+    if (this.settingsModal.isOpen) {
+      if (e.code === 'Escape') {
+        e.preventDefault();
+        this.settingsModal.close();
+      }
+      return;
+    }
+    if (this.galaxyMap?.isOpen) {
+      if (this.galaxyMap.key(e.code)) e.preventDefault();
+      return;
+    }
+
     if (this.photoMode.key(e.code)) {
       e.preventDefault();
       return;
@@ -2759,17 +3716,14 @@ export class ExplorerApp {
       this.scanCodex();
       return;
     }
-    if(this.galaxyMap?.key(e.code)) {
-      e.preventDefault();
-      return;
-    }
     if(this.directory?.key(e.code)) {
       e.preventDefault();
       return;
     }
     if (e.code==='KeyN') {
-      const muted = this.soundscape.toggleMute();
-      this.showToast(muted ? '宇宙音景 · 已静音（按 N 恢复）' : '宇宙音景 · 已开启');
+      const nextMuted = !this.settingsStore.get().muted;
+      this.applySettings({ muted: nextMuted });
+      this.showToast(nextMuted ? '宇宙音景 · 已静音（按 N 恢复）' : '宇宙音景 · 已开启');
       return;
     }
     if (e.code==='KeyH') {
@@ -2779,15 +3733,27 @@ export class ExplorerApp {
       this.flight.levelView();
     } else if (e.code==='KeyR') {
       if (this.terrainLoad.loading) this.cancelTerrainLoad();
-      else void this.reloadTerrain();
+      else if (this.world.regions.has(this.activeBody.id)) void this.reloadTerrain();
+      else if (!this.options.manual) this.showToast('当前天体为程序化地形，无需重载区域数据');
     } else if (e.code==='KeyX') {
       const fwd=quatRotate(this.flight.orientation,[0,0,-1]);
       const picked=this.inspect(fwd,this.sectorState(this.systemPositionAt(this.simTime),fwd));
-      if(!picked)return;
-      if(this.world.neighborhood) this.selectSectorGoal(picked.targetId);
-      else {
+      if(!picked){
+        if (!this.options.manual) this.showToast('请先按住右键或 L 瞄准天体/物种，再按 X 选定或拍特写');
+        return;
+      }
+      if (picked.kind === 'subject') {
+        this.captureSubjectCloseup(picked.targetId);
+        return;
+      }
+      if(this.world.neighborhood) {
+        if (this.selectSectorGoal(picked.targetId) && !this.options.manual) {
+          this.showToast(`已选定目标 · ${picked.name}`);
+        }
+      } else {
         this.targetIndex=this.system.bodies.findIndex(body=>body.id===picked.targetId);
         this.cruise=null;
+        if (!this.options.manual) this.showToast(`已选定目标 · ${picked.name}`);
       }
     } else if (this.world.neighborhood && e.code==='KeyV') {
       const bodies=this.world.neighborhood.targets;
@@ -2798,12 +3764,18 @@ export class ExplorerApp {
     } else if (this.world.neighborhood && e.code==='KeyB') {
       this.selectSectorGoal(this.world.neighborhood.homePlanet);
     } else if (this.world.neighborhood && e.code==='KeyZ' && this.flight.mode==='fly') {
+      if (!this.drive && this.nearestSurfaceGap() < 100_000) {
+        if (!this.options.manual) this.showToast('需飞离地表 100 km 进入太空后再按 Z 开启星际飞行');
+        return;
+      }
       this.cruise=null;
       this.drive=!this.drive;
     } else if (e.code==='KeyP') {
       if (this.cruise && this.cruise!=='抵达') this.cruise=null;
-      else if (this.flight.mode==='fly' && (this.targetBody.id!==this.activeBodyId ||
-        (this.world.neighborhood && !atArrival(length(this.flight.position),this.targetBody.radius)))) {
+      else if (this.flight.mode!=='fly') {
+        if (!this.options.manual) this.showToast('步行或水中无法自动巡航，请先按 F 起飞');
+      } else if (this.targetBody.id!==this.activeBodyId ||
+        (this.world.neighborhood && !atArrival(length(this.flight.position),this.targetBody.radius))) {
         this.drive=false;
         this.magnification=1;
         this.framing=false;
@@ -2812,8 +3784,10 @@ export class ExplorerApp {
         this.longRoute=this.routeLength>80*LY;
         this.cruise='巡航';
       }
-    } else if (e.code==='KeyG') this.aimAtBody(this.targetBody.id);
-    else if (e.code==='KeyT') {
+    } else if (e.code==='KeyG') {
+      this.aimAtBody(this.targetBody.id);
+      if (!this.options.manual) this.showToast(`已对准 · ${this.targetBody.name}`);
+    } else if (e.code==='KeyT') {
       const rates=[0,1,60,600,3600];
       this.clockRate=rates[(rates.indexOf(this.clockRate)+1)%rates.length]!;
       const label = this.clockRate === 0 ? '时间暂停 · 0×' : this.clockRate === 1 ? '时间流速 · 1×（实时）' : `时间流速 · ${this.clockRate}×`;

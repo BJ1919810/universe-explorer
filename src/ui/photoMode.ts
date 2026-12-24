@@ -32,6 +32,7 @@ export interface PhotoModeHost {
   renderFreshFrame(): void;
   getCanvas(): HTMLCanvasElement;
   onCaptureFeedback(message: string): void;
+  onSaveBookmark?: () => void;
 }
 
 /** 垂直 FOV（度）换算近似全画幅 35mm 等效焦距（24 mm 传感器高度）。 */
@@ -54,6 +55,7 @@ export class PhotoModeController {
   private readonly freezeBtn: HTMLButtonElement | null;
   private readonly gridBtn: HTMLButtonElement | null;
   private readonly hideBtn: HTMLButtonElement | null;
+  private readonly bookmarkBtn: HTMLButtonElement | null;
   private readonly captureBtn: HTMLButtonElement | null;
   private readonly exitBtn: HTMLButtonElement | null;
   private readonly statusText: HTMLElement | null;
@@ -88,12 +90,14 @@ export class PhotoModeController {
     this.freezeBtn = hasDoc ? document.querySelector<HTMLButtonElement>('#photo-freeze') : null;
     this.gridBtn = hasDoc ? document.querySelector<HTMLButtonElement>('#photo-grid-btn') : null;
     this.hideBtn = hasDoc ? document.querySelector<HTMLButtonElement>('#photo-hide-btn') : null;
+    this.bookmarkBtn = hasDoc ? document.querySelector<HTMLButtonElement>('#photo-bookmark-btn') : null;
     this.captureBtn = hasDoc ? document.querySelector<HTMLButtonElement>('#photo-capture-btn') : null;
     this.exitBtn = hasDoc ? document.querySelector<HTMLButtonElement>('#photo-exit-btn') : null;
     this.statusText = hasDoc ? document.getElementById('photo-status') : null;
 
     if (this.toggleBtn) {
       this.toggleBtn.hidden = false;
+      this.updateToggleButtonContent();
       this.toggleBtn.addEventListener('click', this.onToggleClick);
     }
     this.sunSlider?.addEventListener('input', this.onSunInput);
@@ -102,6 +106,7 @@ export class PhotoModeController {
     this.freezeBtn?.addEventListener('click', this.onFreezeClick);
     this.gridBtn?.addEventListener('click', this.onGridClick);
     this.hideBtn?.addEventListener('click', this.onHideClick);
+    this.bookmarkBtn?.addEventListener('click', this.onBookmarkClick);
     this.captureBtn?.addEventListener('click', this.onCaptureClick);
     this.exitBtn?.addEventListener('click', this.onExitClick);
   }
@@ -343,6 +348,26 @@ export class PhotoModeController {
     this.setControlsHidden(!this.controlsHidden);
   };
 
+  private updateToggleButtonContent(): void {
+    if (!this.toggleBtn || typeof document === 'undefined') return;
+    this.toggleBtn.textContent = '';
+    const kbd = document.createElement('kbd');
+    kbd.className = 'ue-nav-kbd';
+    kbd.textContent = 'O';
+    const label = document.createElement('span');
+    label.textContent = '拍照';
+    this.toggleBtn.append(kbd, label);
+    this.toggleBtn.setAttribute('aria-label', '拍照模式（快捷键 O）');
+  }
+
+  private readonly onBookmarkClick = (): void => {
+    this.bookmarkBtn?.blur();
+    if (this.host.onSaveBookmark) {
+      this.host.onSaveBookmark();
+      this.showStatus('已保存到探索者手账');
+    }
+  };
+
   private readonly onCaptureClick = (): void => {
     this.captureSnapshot(true);
   };
@@ -370,6 +395,7 @@ export class PhotoModeController {
     this.freezeBtn?.removeEventListener('click', this.onFreezeClick);
     this.gridBtn?.removeEventListener('click', this.onGridClick);
     this.hideBtn?.removeEventListener('click', this.onHideClick);
+    this.bookmarkBtn?.removeEventListener('click', this.onBookmarkClick);
     this.captureBtn?.removeEventListener('click', this.onCaptureClick);
     this.exitBtn?.removeEventListener('click', this.onExitClick);
     if (this.toggleBtn) this.toggleBtn.hidden = true;

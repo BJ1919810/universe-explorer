@@ -87,6 +87,8 @@ export class TileManager {
   private disposed = false;
   private lastSelection: LodSelection | null = null;
   private lastRenderKeys: string[] = [];
+  private _revision = 0;
+  private lastKeySignature = '';
   private readonly resident = new Set<string>();
   private readonly refining = new Set<string>();
   private complete = false;
@@ -123,6 +125,10 @@ export class TileManager {
 
   get maxLevel(): number { return this.opts.lod.maxLevel; }
   get gridSize(): number { return this.opts.gridSize; }
+
+  setSplitThresholdPx(thresholdPx: number): void {
+    this.selector.setSplitThresholdPx(thresholdPx);
+  }
 
   whenReady(): Promise<void> {
     return this.pool.whenReady();
@@ -178,9 +184,23 @@ export class TileManager {
     };
     for (const root of selection.roots) emit(root);
     this.lastRenderKeys = renderKeys;
+    const sig = renderKeys.join('|');
+    if (sig !== this.lastKeySignature) {
+      this.lastKeySignature = sig;
+      this._revision++;
+    }
   }
 
   renderKeys(): readonly string[] { return this.lastRenderKeys; }
+
+  /** True once every visible level-0 root face tile is cached (avoids partial-tile holes). */
+  rootsReady(): boolean {
+    if (this.lastSelection === null) return false;
+    return this.lastSelection.roots.every((r) => !r.visible || this.cache.has(r.key));
+  }
+
+  /** Monotonic counter incremented whenever the visible tile set changes. */
+  get revision(): number { return this._revision; }
 
   /** 本帧所选地表叶，包含视锥外的几何。绘制子集由 renderKeys() 给出。 */
   renderedTileAt(dir: Vec3): string | null {

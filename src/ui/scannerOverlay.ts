@@ -40,11 +40,19 @@ export interface ResolvedScannerMarker extends ScannerMarkerInput {
   readonly distanceText: string;
 }
 
+export interface ScannerSafeInsets {
+  readonly topPx?: number;
+  readonly bottomPx?: number;
+  readonly leftPx?: number;
+  readonly rightPx?: number;
+}
+
 export interface ScannerOverlayOptions {
   readonly parent?: HTMLElement | null;
   readonly maxMarkers?: number;
   readonly durationMs?: number;
   readonly edgeMarginPx?: number;
+  readonly safeInsets?: ScannerSafeInsets;
   readonly viewportWidth?: number;
   readonly viewportHeight?: number;
 }
@@ -181,23 +189,29 @@ export function selectScannerMarkers(
     .slice(0, limit);
 }
 
-/** 计算标牌最终屏幕坐标；若在视口外或相机背后则吸附到安全边缘并输出箭头朝向角（弧度）。 */
+/** 计算标牌最终屏幕坐标；若在视口外、相机背后或越过安全区则吸附到安全区并输出箭头朝向角（弧度）。 */
 export function resolveMarkerScreenPlacement(
   marker: ScannerMarkerInput,
   width: number,
   height: number,
   edgeMarginPx = SCANNER_DEFAULT_EDGE_MARGIN_PX,
+  safeInsets?: ScannerSafeInsets,
 ): ResolvedScannerMarker {
   const safeW = Math.max(2, width);
   const safeH = Math.max(2, height);
-  const margin = Math.max(8, Math.min(edgeMarginPx, safeW * 0.4, safeH * 0.4));
+  const margin = Math.max(8, Math.min(edgeMarginPx, safeW * 0.35, safeH * 0.35));
+
+  const minX = Math.min(safeW * 0.45, Math.max(margin, safeInsets?.leftPx ?? 0));
+  const maxX = Math.max(safeW * 0.55, Math.min(safeW - margin, safeW - (safeInsets?.rightPx ?? 0)));
+  const minY = Math.min(safeH * 0.42, Math.max(margin, safeInsets?.topPx ?? 0));
+  const maxY = Math.max(safeH * 0.58, Math.min(safeH - margin, safeH - (safeInsets?.bottomPx ?? 0)));
 
   const inside =
     marker.inFront &&
-    marker.screenX >= margin &&
-    marker.screenX <= safeW - margin &&
-    marker.screenY >= margin &&
-    marker.screenY <= safeH - margin;
+    marker.screenX >= minX &&
+    marker.screenX <= maxX &&
+    marker.screenY >= minY &&
+    marker.screenY <= maxY;
 
   if (inside) {
     return {
@@ -221,16 +235,14 @@ export function resolveMarkerScreenPlacement(
     vy = 1;
   }
 
-  const halfW = Math.max(1, cx - margin);
-  const halfH = Math.max(1, cy - margin);
-  const tx = Math.abs(vx) > 1e-6 ? halfW / Math.abs(vx) : Infinity;
-  const ty = Math.abs(vy) > 1e-6 ? halfH / Math.abs(vy) : Infinity;
-  const t = Math.min(tx, ty);
+  const tx = vx < -1e-6 ? (minX - cx) / vx : vx > 1e-6 ? (maxX - cx) / vx : Infinity;
+  const ty = vy < -1e-6 ? (minY - cy) / vy : vy > 1e-6 ? (maxY - cy) / vy : Infinity;
+  const t = Math.max(0, Math.min(tx, ty));
 
   return {
     ...marker,
-    displayX: cx + vx * t,
-    displayY: cy + vy * t,
+    displayX: Math.max(minX, Math.min(maxX, cx + vx * t)),
+    displayY: Math.max(minY, Math.min(maxY, cy + vy * t)),
     offscreen: true,
     arrowAngleRad: Math.atan2(vy, vx),
     distanceText: formatScanDistance(marker.distance),
@@ -391,6 +403,7 @@ export class ScannerOverlay {
   readonly maxMarkers: number;
   readonly durationMs: number;
   private readonly edgeMarginPx: number;
+  private safeInsets?: ScannerSafeInsets;
   private viewportWidth: number;
   private viewportHeight: number;
 
@@ -408,6 +421,7 @@ export class ScannerOverlay {
     this.maxMarkers = options.maxMarkers ?? SCANNER_DEFAULT_MAX_MARKERS;
     this.durationMs = options.durationMs ?? SCANNER_DEFAULT_DURATION_MS;
     this.edgeMarginPx = options.edgeMarginPx ?? SCANNER_DEFAULT_EDGE_MARGIN_PX;
+    this.safeInsets = options.safeInsets;
 
     const hasWindow = typeof window !== 'undefined';
     this.viewportWidth = options.viewportWidth ?? (hasWindow ? Math.max(1, window.innerWidth) : 1280);
@@ -437,6 +451,14 @@ export class ScannerOverlay {
   setViewport(width: number, height: number): void {
     if (Number.isFinite(width) && width > 0) this.viewportWidth = width;
     if (Number.isFinite(height) && height > 0) this.viewportHeight = height;
+    if (this.pulseStartMs !== null && !this.disposed) {
+      this.recomputeLayout();
+      this.syncDom(defaultNowMs());
+    }
+  }
+
+  setSafeInsets(insets: ScannerSafeInsets): void {
+    this.safeInsets = insets;
     if (this.pulseStartMs !== null && !this.disposed) {
       this.recomputeLayout();
       this.syncDom(defaultNowMs());
@@ -524,9 +546,33 @@ export class ScannerOverlay {
   }
 
   private recomputeLayout(): void {
-    this.resolvedMarkers = this.selectedMarkers.map((m) =>
-      resolveMarkerScreenPlacement(m, this.viewportWidth, this.viewportHeight, this.edgeMarginPx),
+    const placed = this.selectedMarkers.map((m) =>
+      resolveMarkerScreenPlacement(m, this.viewportWidth, this.viewportHeight, this.edgeMarginPx, this.safeInsets),
     );
+    // 轻度垂直防重叠推开（同屏最多 10 个标签，O(N²) 零开销）
+    const safeH = Math.max(2, this.viewportHeight);
+    const minY = Math.min(safeH * 0.42, Math.max(this.edgeMarginPx, this.safeInsets?.topPx ?? 0));
+    const maxY = Math.max(safeH * 0.58, Math.min(safeH - this.edgeMarginPx, safeH - (this.safeInsets?.bottomPx ?? 0)));
+    const minDy = 52;
+    const minDx = 178;
+    const mutable = placed.map((m) => ({ ...m }));
+    for (let pass = 0; pass < 3; pass++) {
+      for (let i = 0; i < mutable.length; i++) {
+        for (let j = i + 1; j < mutable.length; j++) {
+          const a = mutable[i]!;
+          const b = mutable[j]!;
+          const dx = Math.abs(a.displayX - b.displayX);
+          const dy = b.displayY - a.displayY;
+          if (dx < minDx && Math.abs(dy) < minDy) {
+            const push = (minDy - Math.abs(dy)) * 0.5 + 1;
+            const sign = dy >= 0 ? 1 : -1;
+            mutable[i] = { ...a, displayY: Math.max(minY, Math.min(maxY, a.displayY - sign * push)) };
+            mutable[j] = { ...b, displayY: Math.max(minY, Math.min(maxY, b.displayY + sign * push)) };
+          }
+        }
+      }
+    }
+    this.resolvedMarkers = mutable;
   }
 
   private mountDom(parent: HTMLElement | null): void {

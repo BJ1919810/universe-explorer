@@ -20,12 +20,14 @@ import {
   Vector3,
 } from 'three/webgpu';
 import { add, distance, normalize, scale, sub, type Vec3 } from '../../core/vec3.ts';
-import { type BodyShape, surfacePoint } from '../../planet/shape.ts';
+import { type BodyShape, surfaceCoordinates, surfacePoint } from '../../planet/shape.ts';
 import type { Obstacle } from '../../controls/obstacles.ts';
 import { AssetStore, type AssetHandle } from './assetStore.ts';
 import { GlbLoader, type GlbBatch, type LoadedGlb } from './glbAsset.ts';
+import type { MeshStandardNodeMaterial } from 'three/webgpu';
 import { pilotKey } from './pilotCatalog.ts';
 import { ALL_ECOLOGY_BY_KEY } from './atlasCatalog.ts';
+import { woodlandForestDetail } from '../woodland.ts';
 import { localTangentBasis, visitWorldGridCells, worldCellDir, worldCellHash } from './worldGrid.ts';
 
 export type PlanetBiomeId =
@@ -53,6 +55,10 @@ export interface PlanetEcologyGround {
   readonly woodlandAt: (dir: Vec3) => number;
   /** 脚下地形瓦片键：粗网格细化后触发重贴地。 */
   readonly groundKey?: string | null;
+  /** 可选：解析稳定高程（仅用于生态区/岸线判定，不随粗网格 LOD 波动）。 */
+  readonly ruleHeightAt?: (dir: Vec3) => number;
+  /** 可选：TileManager 可见瓦片修订号，远景瓦片细化后平滑重贴地。 */
+  readonly tileRevision?: number;
   /** 可选排除区（如 ECO-01B 试点锚点），在其半径内自动让位避免重复叠加。 */
   readonly exclusionCenter?: Vec3;
   readonly exclusionRadius?: number;
@@ -60,6 +66,10 @@ export interface PlanetEcologyGround {
   readonly speed?: number;
   /** 玩家生态密度倍率（low=0.55 / medium=1.0 / high=1.35）。 */
   readonly densityScale?: number;
+  /** 可选行星确定性生态种子：不同星系的温带星球呈现差异化物种组合。 */
+  readonly bodySeed?: number;
+  /** 可选主星色温（K），预留给星系风貌调制。 */
+  readonly stellarKelvin?: number;
 }
 
 interface Placement {
@@ -80,12 +90,12 @@ interface BatchLayer {
 
 const STREAM_ALTITUDE_MAX = 155;
 const STREAM_RADIUS = 148;
-const INNER_DETAIL_RADIUS = 48;
-const CELL_STEP = 11.5;
-const RECENTER_DIST = 38;
+const INNER_DETAIL_RADIUS = 64;
+const CELL_STEP = 9.5;
+const RECENTER_DIST = 34;
 const FAST_PAUSE_SPEED = 110;
 const FAST_HIDE_SPEED = 240;
-const MAX_INSTANCES = 520;
+const MAX_INSTANCES = 920;
 const IDLE_EVICT_REBUILDS = 4;
 /** 高模树林平滑接管程序化树的既有契约半径（米）与全视距外延半径（米）。 */
 const TREE_TAKEOVER_INNER = 58;
@@ -117,10 +127,38 @@ const BROADLEAF_UNDERSTORY = [
   'lilac', 'brackets',
 ] as const;
 
-const ALPINE_UNDERSTORY = [
-  'slab', 'moss', 'moss-bed', 'fern', 'fiddlehead', 'cones',
-  'brackets', 'chanterelle', 'kindling', 'berries', 'nurse-log',
+const ALPINE_CANOPY_FLOOR = [
+  'leaf-fall', 'fern', 'fiddlehead', 'moss-bed', 'cones', 'kindling', 'chanterelle', 'amanita',
 ] as const;
+
+const ALPINE_EDGE_SKIRT = [
+  'fern', 'grass', 'daisy', 'berries', 'moss', 'violet',
+] as const;
+
+const ALPINE_GLADE_FLORA = [
+  'grass', 'oat', 'flax', 'daisy', 'gold', 'violet', 'bells', 'clover', 'slab',
+] as const;
+
+const LARGE_FLOOR_PROPS = new Set<string>(['nurse-log', 'slab', 'hollow', 'buttress']);
+
+const GROUND_EMBED_MAP: Readonly<Record<string, number>> = {
+  'leaf-fall': -0.032,
+  'nurse-log': -0.055,
+  'moss-bed': -0.048,
+  slab: -0.055,
+  shingle: -0.035,
+  cones: -0.025,
+  kindling: -0.028,
+  moss: -0.024,
+  fern: -0.022,
+  fiddlehead: -0.02,
+  grass: -0.02,
+  clover: -0.02,
+};
+
+const SLOPE_ALIGN_PROPS = new Set<string>([
+  'leaf-fall', 'moss', 'moss-bed', 'nurse-log', 'slab', 'shingle', 'cones', 'kindling',
+]);
 
 const INTERTIDAL_SPECIES = [
   'tidepool', 'tide-reef', 'mussels', 'barnacles', 'scallop', 'whelk', 'wrack', 'drift',
@@ -156,10 +194,14 @@ export function classifyBiome(
   return 'flower-meadow';
 }
 
+export interface PlanetEcologyOptions {
+  readonly onMaterial?: (material: MeshStandardNodeMaterial) => void;
+}
+
 export class PlanetEcologyLayer {
   readonly root = new Group();
   private readonly store: AssetStore<LoadedGlb>;
-  private readonly loader = new GlbLoader();
+  private readonly loader: GlbLoader;
   private readonly layers = new Map<string, BatchLayer>();
   private readonly loading = new Set<string>();
   private readonly tmpMat = new Matrix4();
@@ -172,15 +214,22 @@ export class PlanetEcologyLayer {
   private anchorDir: Vec3 | null = null;
   private anchorPos: Vec3 | null = null;
   private anchorGroundKey: string | null | undefined = undefined;
+  private anchorTileRev: number | undefined = undefined;
   private lastDensityScale = 1;
+  private altScale = 1;
   private placements: Placement[] = [];
   private treeObstacles: Obstacle[] = [];
   private activeBiome: PlanetBiomeId | null = null;
+  private readonly lodMemory = new Map<string, number>();
   private generation = 0;
   private disposed = false;
   private readonly loadErrors: string[] = [];
 
-  constructor(private readonly scene: { add(o: Group): void; remove(o: Group): void }) {
+  constructor(
+    private readonly scene: { add(o: Group): void; remove(o: Group): void },
+    options: PlanetEcologyOptions = {},
+  ) {
+    this.loader = new GlbLoader(options.onMaterial ? { onMaterial: options.onMaterial } : {});
     this.store = new AssetStore<LoadedGlb>({
       load: async (key) => {
         const record = ALL_ECOLOGY_BY_KEY.get(key);
@@ -189,7 +238,7 @@ export class PlanetEcologyLayer {
       },
       dispose: (_key, resource) => resource.dispose(),
       measure: (resource) => resource.gpuBytes,
-      maxIdle: 0,
+      maxIdle: 24,
     });
     this.root.name = 'eco02b-planet-streaming';
     this.root.visible = false;
@@ -198,6 +247,19 @@ export class PlanetEcologyLayer {
 
   get currentBiome(): PlanetBiomeId | null {
     return this.activeBiome;
+  }
+
+  /** True once at least one GLB tree batch is loaded and actively drawn (avoids bald wipeout while loading). */
+  hasReadyTrees(): boolean {
+    if (!this.root.visible || this.activeBiome === 'arid-desert') return false;
+    for (const [k, layer] of this.layers) {
+      // pilotKey format is `${id}@L${lod}` (keep ':' split as fallback)
+      const id = (k.split('@')[0] ?? k).split(':')[0] ?? '';
+      if (TREE_SPECIES.has(id) && layer.meshes.some((m) => m.visible && m.count > 0)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -218,9 +280,9 @@ export class PlanetEcologyLayer {
   }
 
   private treeSuppressBand(dir: Vec3, inner: number, outer: number): number {
-    if (!this.root.visible || this.anchorPos === null || this.activeBiome === 'arid-desert') return 0;
+    if (!this.root.visible || this.anchorPos === null || this.anchorDir === null || this.activeBiome === 'arid-desert') return 0;
     const r = Math.hypot(this.anchorPos[0], this.anchorPos[1], this.anchorPos[2]);
-    const cosA = Math.max(-1, Math.min(1, (dir[0] * this.anchorPos[0] + dir[1] * this.anchorPos[1] + dir[2] * this.anchorPos[2]) / Math.max(1, r)));
+    const cosA = Math.max(-1, Math.min(1, dir[0] * this.anchorDir[0] + dir[1] * this.anchorDir[1] + dir[2] * this.anchorDir[2]));
     const arc = Math.acos(cosA) * r;
     if (arc <= inner) return 1;
     if (arc >= outer) return 0;
@@ -273,7 +335,7 @@ export class PlanetEcologyLayer {
       return;
     }
 
-    const dir = normalize(cameraPos);
+    const dir = surfaceCoordinates(ground.shape, cameraPos).dir;
     const groundH = ground.heightAt(dir);
     // 允许站在浅海/海岸水面（海床深至 -28 m）时依然为 80 m 内的对岸陆地流式生成高模树林与潮间带
     if (groundH < ground.seaLevel - 28) {
@@ -294,7 +356,9 @@ export class PlanetEcologyLayer {
 
     const densityScale = ground.densityScale ?? 1;
     const densityChanged = Math.abs(densityScale - this.lastDensityScale) > 0.05;
-    const groundRefined = ground.groundKey !== undefined && ground.groundKey !== this.anchorGroundKey;
+    const groundRefined =
+      (ground.groundKey !== undefined && ground.groundKey !== this.anchorGroundKey) ||
+      (ground.tileRevision !== undefined && ground.tileRevision !== this.anchorTileRev);
     const distFromAnchor = this.anchorPos === null ? Infinity : distance(surfacePos, this.anchorPos);
     const needsRebuild =
       this.anchorDir === null ||
@@ -305,6 +369,7 @@ export class PlanetEcologyLayer {
     if (needsRebuild) {
       this.anchorPos = surfacePos;
       this.anchorGroundKey = ground.groundKey;
+      this.anchorTileRev = ground.tileRevision;
       this.lastDensityScale = densityScale;
       this.rebuildAround(dir, surfacePos, ground, densityScale);
     }
@@ -317,6 +382,13 @@ export class PlanetEcologyLayer {
 
     this.root.visible = this.placements.length > 0;
     if (this.root.visible && this.anchorPos !== null) {
+      // Smooth per-instance altitude fade over 125..155 m AGL (never scales root, avoiding sideways slide).
+      const tAlt = altitudeAboveGround <= 125 ? 0 : Math.min(1, (altitudeAboveGround - 125) / (STREAM_ALTITUDE_MAX - 125));
+      const nextAltScale = Math.max(0.05, 1 - tAlt * tAlt * (3 - 2 * tAlt));
+      if (Math.abs(nextAltScale - this.altScale) > 0.04) {
+        this.altScale = nextAltScale;
+        this.syncMeshes();
+      }
       // 必须使用 float64 浮动锚点差值，避免 6.37e6 行星坐标进入 float32 导致 0.5m 级模型折纸量化
       this.root.position.set(
         this.anchorPos[0] - cameraPos[0],
@@ -330,42 +402,50 @@ export class PlanetEcologyLayer {
     this.anchorDir = centerDir;
     const { t1, t2 } = localTangentBasis(centerDir);
 
-    const centerH = ground.heightAt(centerDir);
-    const centerCli = ground.climateAt(centerDir, centerH);
+    const ruleH = ground.ruleHeightAt ?? ground.heightAt;
+    const centerRuleH = ruleH(centerDir);
+    const centerCli = ground.climateAt(centerDir, centerRuleH);
     const centerWood = ground.woodlandAt(centerDir);
-    this.activeBiome = classifyBiome(centerH - ground.seaLevel, 0.1, centerCli.temperature, centerCli.moisture, centerWood);
+    this.activeBiome = classifyBiome(centerRuleH - ground.seaLevel, 0.1, centerCli.temperature, centerCli.moisture, centerWood);
 
-    const list: Placement[] = [];
-    const nextObstacles: Obstacle[] = [];
-    const largePlaced: Array<{ pos: Vec3; radius: number }> = [];
+    const candidates: Array<{ dist: number; priority: number; placement: Placement; isLarge: boolean; isTree: boolean; minClear: number }> = [];
+    const nextLodMemory = new Map<string, number>();
     const R = Math.hypot(centerPos[0], centerPos[1], centerPos[2]);
     const eps = 1.2 / Math.max(1000, R);
-    const maxBudget = Math.max(140, Math.min(MAX_INSTANCES, Math.round(MAX_INSTANCES * densityScale)));
+    const maxBudget = Math.max(180, Math.min(MAX_INSTANCES, Math.round(MAX_INSTANCES * densityScale)));
     const densityPass = Math.min(1, Math.max(0.35, densityScale));
 
-    // 世界固定 Cube-Sphere 格点：每棵树/每块石头的物种、位置与朝向永久锁定在 (face, ix, iy)，绝不随玩家移动
-    // k=0 主槽位在 0..148 m 内采用完全一致的判定（92 m 外按世界格点棋盘稀疏），保证树林绝不随相机边界闪烁/漂移；
-    // k=1 仅在 48 m 近景内补充林下菌菇/蕨类/野花等微生态细节。
+    // 世界固定 Cube-Sphere 格点：每棵树/每块石头的物种、位置与朝向永久锁定在 (face, ix, iy)，
+    // 共用 woodlandForestDetail 划分林核、羽化林缘、可穿行林窗并生成脚下伴生裙摆。
     visitWorldGridCells(ground.shape, centerDir, STREAM_RADIUS, CELL_STEP, ({ face, ix, iy, step }) => {
-      if (list.length >= maxBudget) return false;
       const centerCellDir = worldCellDir(face, ix, iy, 0.5, 0.5, step);
-      const cellSurf = surfacePoint(ground.shape, centerCellDir, centerH);
+      const cellSurf = surfacePoint(ground.shape, centerCellDir, centerRuleH);
       const cellDist = distance(cellSurf, centerPos);
       if (cellDist > STREAM_RADIUS) return;
 
       const outerTreeOnly = cellDist > INNER_DETAIL_RADIUS;
-      if (cellDist > 92 && ((ix + iy) & 1) !== 0) return;
-      const baseCount = outerTreeOnly ? 1 : (worldCellHash(face, ix, iy, 11) < 0.68 ? 2 : 1);
+      const baseCount = outerTreeOnly ? 1 : (worldCellHash(face, ix, iy, 11) < 0.72 ? 2 : 1);
+      const horizonFade = cellDist <= 118
+        ? 1
+        : Math.max(0.05, 1 - (cellDist - 118) / (STREAM_RADIUS - 118));
+      const smoothScale = horizonFade * horizonFade * (3 - 2 * horizonFade);
+      const innerFade = outerTreeOnly
+        ? 1
+        : cellDist <= 48
+          ? 1
+          : Math.max(0.1, 1 - (cellDist - 48) / (INNER_DETAIL_RADIUS - 48));
+      const innerSmooth = innerFade * innerFade * (3 - 2 * innerFade);
 
-      for (let k = 0; k < baseCount && list.length < maxBudget; k++) {
-        if (k === 0 && worldCellHash(face, ix, iy, 17) > 0.78) continue;
+      for (let k = 0; k < baseCount; k++) {
+        if (k === 0 && worldCellHash(face, ix, iy, 17) > 0.80) continue;
         if (densityPass < 0.99 && worldCellHash(face, ix, iy, 251 + k * 5) > densityPass) continue;
         const jx = 0.08 + worldCellHash(face, ix, iy, 31 + k * 7) * 0.84;
         const jy = 0.08 + worldCellHash(face, ix, iy, 53 + k * 13) * 0.84;
         const dir = worldCellDir(face, ix, iy, jx, jy, step);
-        const h = ground.heightAt(dir);
-        const hSea = h - ground.seaLevel;
+        const rH = ruleH(dir);
+        const hSea = rH - ground.seaLevel;
         if (hSea < -0.35) continue;
+        const h = ground.heightAt(dir);
 
         const pos = surfacePoint(ground.shape, dir, h);
         const dist = distance(pos, centerPos);
@@ -378,61 +458,184 @@ export class PlanetEcologyLayer {
           continue;
         }
 
-        // 中心差分求局部坡度与法线
-        const h1 = ground.heightAt(normalize(add(dir, scale(t1, eps))));
-        const h2 = ground.heightAt(normalize(add(dir, scale(t2, eps))));
-        const dx = (h1 - h) / 1.2;
-        const dy = (h2 - h) / 1.2;
+        // 中心差分与伴生裙摆必须使用单元格自身世界固定切基 (cellT1, cellT2)，
+        // 避免相机移动触发 recenter 后中心切基旋转造成倾角/裙摆漂移。
+        const { t1: cellT1, t2: cellT2 } = localTangentBasis(dir);
+        const h1 = ruleH(normalize(add(dir, scale(cellT1, eps))));
+        const h2 = ruleH(normalize(add(dir, scale(cellT2, eps))));
+        const dx = (h1 - rH) / 1.2;
+        const dy = (h2 - rH) / 1.2;
         const slope = Math.min(1, Math.hypot(dx, dy));
         if (slope > 0.68) continue;
 
-        const cli = ground.climateAt(dir, h);
+        const cli = ground.climateAt(dir, rH);
         const wood = ground.woodlandAt(dir);
+        const fd = woodlandForestDetail(dir, R);
         const biome = classifyBiome(hSea, slope, cli.temperature, cli.moisture, wood);
-        const rPick = worldCellHash(face, ix, iy, 97 + k * 17);
-        const rVar = worldCellHash(face, ix, iy, 211 + k * 29);
-        const chosen = this.chooseSpecies(biome, rPick, rVar, dist, outerTreeOnly, wood, hSea, cli.temperature);
+        const seedBias = ground.bodySeed !== undefined ? (ground.bodySeed & 0xffff) : 0;
+        const rPick = worldCellHash(face, ix, iy, 97 + k * 17 + seedBias);
+        const rVar = worldCellHash(face, ix, iy, 211 + k * 29 + seedBias);
+        const memKey = `${face}:${ix}:${iy}:${k}`;
+        const prevLod = this.lodMemory.get(memKey);
+        const chosen = this.chooseSpecies(
+          biome, rPick, rVar, dist, outerTreeOnly, fd.canopy, hSea, cli.temperature, prevLod,
+        );
         if (chosen === null) continue;
+        nextLodMemory.set(memKey, chosen.lod);
 
         const yaw = worldCellHash(face, ix, iy, 131 + k * 19) * Math.PI * 2;
         const sRand = worldCellHash(face, ix, iy, 163 + k * 23);
         const isTree = TREE_SPECIES.has(chosen.id);
         const isLarge = LARGE_PROP_SPECIES.has(chosen.id);
+        const minClear = chosen.id === 'banyan' ? 14 : chosen.id === 'cliff' || chosen.id === 'gate' ? 16 : 6.0;
 
-        if (isLarge) {
-          const minClear = chosen.id === 'banyan' ? 14 : chosen.id === 'cliff' || chosen.id === 'gate' ? 16 : 6.5;
-          if ((chosen.id === 'cliff' || chosen.id === 'gate') && dist < 12) continue;
-          let overlap = false;
-          for (const p of largePlaced) {
-            if (distance(pos, p.pos) < Math.max(minClear, p.radius)) {
-              overlap = true;
-              break;
-            }
-          }
-          if (overlap) continue;
-          largePlaced.push({ pos, radius: minClear });
-        }
-
-        const scl =
+        const sclBase =
           chosen.id === 'banyan'
             ? 0.72 + sRand * 0.30
             : chosen.id === 'cliff' || chosen.id === 'gate'
               ? 0.85 + sRand * 0.40
               : isTree
-                ? 0.84 + sRand * 0.48
-                : 0.85 + sRand * 0.55;
+                ? (biome === 'alpine-conifer' ? 0.78 + sRand * 0.68 : 0.84 + sRand * 0.52)
+                : 0.86 + sRand * 0.56;
+        const scl = sclBase * (isTree ? smoothScale : innerSmooth);
 
-        const normal = isTree
-          ? dir
-          : normalize(sub(sub(dir, scale(t1, dx * 0.5)), scale(t2, dy * 0.5)));
+        const surfNormal = normalize(sub(sub(dir, scale(cellT1, dx * 0.5)), scale(cellT2, dy * 0.5)));
+        let normal: Vec3;
+        if (isTree) {
+          // 轻微自然树干倾角（±3.8°），打破机械垂直电线杆感
+          const leanAng = (worldCellHash(face, ix, iy, 313 + k * 11) - 0.5) * 0.13;
+          const leanDir = worldCellHash(face, ix, iy, 337 + k * 13) * Math.PI * 2;
+          const lx = Math.cos(leanDir) * Math.sin(leanAng);
+          const lz = Math.sin(leanDir) * Math.sin(leanAng);
+          normal = normalize(add(dir, add(scale(cellT1, lx), scale(cellT2, lz))));
+        } else if (SLOPE_ALIGN_PROPS.has(chosen.id)) {
+          normal = normalize([
+            dir[0] * 0.22 + surfNormal[0] * 0.78,
+            dir[1] * 0.22 + surfNormal[1] * 0.78,
+            dir[2] * 0.22 + surfNormal[2] * 0.78,
+          ]);
+        } else {
+          normal = normalize([
+            dir[0] * 0.55 + surfNormal[0] * 0.45,
+            dir[1] * 0.55 + surfNormal[1] * 0.45,
+            dir[2] * 0.55 + surfNormal[2] * 0.45,
+          ]);
+        }
 
-        list.push({ species: chosen.id, lod: chosen.lod, worldPos: pos, normal, yaw, scale: scl });
-        if (isTree && dist < 34) {
-          const trunkR = chosen.id === 'banyan' ? 0.95 : chosen.id === 'bamboo' ? 0.55 : 0.34;
-          nextObstacles.push({ base: pos, height: 3.4 * scl, radius: trunkR * scl });
+        const embed = GROUND_EMBED_MAP[chosen.id] ?? (isTree ? -0.06 : -0.015);
+        const placedPos = embed !== 0 ? surfacePoint(ground.shape, dir, h + embed) : pos;
+
+        const priority = worldCellHash(face, ix, iy, 977 + k * 31);
+        candidates.push({
+          dist,
+          priority,
+          isLarge,
+          isTree,
+          minClear,
+          placement: { species: chosen.id, lod: chosen.lod, worldPos: placedPos, normal, yaw, scale: scl },
+        });
+
+        // 伴生根系裙摆：消除树干、倒木、巨岩在平坦绿地上的「孤立光秃感」（严格基于 cellT1/cellT2 锁定世界坐标）
+        if (biome !== 'arid-desert' && biome !== 'rocky-shore') {
+          const isLargeFloor = LARGE_FLOOR_PROPS.has(chosen.id);
+          if (isTree && dist < 54 && hSea >= 0.8) {
+            const skirtCount = worldCellHash(face, ix, iy, 509 + k * 7) < 0.62 ? 2 : 1;
+            for (let s = 0; s < skirtCount; s++) {
+              const ang = worldCellHash(face, ix, iy, 541 + k * 17 + s * 29) * Math.PI * 2;
+              const rad = 1.3 + worldCellHash(face, ix, iy, 577 + k * 19 + s * 31) * 2.1;
+              const cDir = normalize(add(dir, add(scale(cellT1, (Math.cos(ang) * rad) / R), scale(cellT2, (Math.sin(ang) * rad) / R))));
+              const cRuleH = ruleH(cDir);
+              if (cRuleH - ground.seaLevel < 0.8) continue;
+              const cH = ground.heightAt(cDir);
+              const pool = fd.canopy >= 0.38 ? ALPINE_CANOPY_FLOOR : ALPINE_EDGE_SKIRT;
+              const pickId = pickFrom(pool, worldCellHash(face, ix, iy, 613 + k * 23 + s * 37));
+              const comp = pickAvailable(pickId, dist > 16 ? 1 : 0);
+              if (!comp) continue;
+              const cEmbed = GROUND_EMBED_MAP[comp.id] ?? -0.02;
+              const cPos = surfacePoint(ground.shape, cDir, cH + cEmbed);
+              const cDist = distance(cPos, centerPos);
+              const cScale = (0.78 + worldCellHash(face, ix, iy, 647 + k * 11 + s * 41) * 0.56) * innerSmooth;
+              const cYaw = worldCellHash(face, ix, iy, 673 + k * 13 + s * 43) * Math.PI * 2;
+              candidates.push({
+                dist: cDist,
+                priority: worldCellHash(face, ix, iy, 991 + s * 17),
+                isLarge: false,
+                isTree: false,
+                minClear: 0,
+                placement: {
+                  species: comp.id,
+                  lod: comp.lod,
+                  worldPos: cPos,
+                  normal: SLOPE_ALIGN_PROPS.has(comp.id) ? surfNormal : cDir,
+                  yaw: cYaw,
+                  scale: cScale,
+                },
+              });
+            }
+          } else if (isLargeFloor && dist < 48 && hSea >= 0.8) {
+            const ang = worldCellHash(face, ix, iy, 709 + k * 17) * Math.PI * 2;
+            const rad = 0.85 + worldCellHash(face, ix, iy, 739 + k * 19) * 0.95;
+            const cDir = normalize(add(dir, add(scale(cellT1, (Math.cos(ang) * rad) / R), scale(cellT2, (Math.sin(ang) * rad) / R))));
+            const cH = ground.heightAt(cDir);
+            const pickId = pickFrom(['fern', 'moss', 'leaf-fall', 'grass'] as const, worldCellHash(face, ix, iy, 769 + k * 23));
+            const comp = pickAvailable(pickId, dist > 16 ? 1 : 0);
+            if (comp) {
+              const cEmbed = GROUND_EMBED_MAP[comp.id] ?? -0.02;
+              const cPos = surfacePoint(ground.shape, cDir, cH + cEmbed);
+              candidates.push({
+                dist: distance(cPos, centerPos),
+                priority: worldCellHash(face, ix, iy, 997 + k * 11),
+                isLarge: false,
+                isTree: false,
+                minClear: 0,
+                placement: {
+                  species: comp.id,
+                  lod: comp.lod,
+                  worldPos: cPos,
+                  normal: SLOPE_ALIGN_PROPS.has(comp.id) ? surfNormal : cDir,
+                  yaw: worldCellHash(face, ix, iy, 797 + k * 29) * Math.PI * 2,
+                  scale: (0.82 + worldCellHash(face, ix, iy, 823 + k * 31) * 0.45) * innerSmooth,
+                },
+              });
+            }
+          }
         }
       }
     });
+    this.lodMemory.clear();
+    for (const [k, v] of nextLodMemory) this.lodMemory.set(k, v);
+
+    // Deterministic world-hash priority overlap rejection (never flips when walking around).
+    const largeByPrio = candidates.filter((c) => c.isLarge).sort((a, b) => a.priority - b.priority);
+    const largePlaced: Array<{ pos: Vec3; radius: number }> = [];
+    const rejectedLarge = new Set<object>();
+    for (const c of largeByPrio) {
+      let overlap = false;
+      for (const p of largePlaced) {
+        if (distance(c.placement.worldPos, p.pos) < Math.max(c.minClear, p.radius)) {
+          overlap = true;
+          break;
+        }
+      }
+      if (overlap) rejectedLarge.add(c);
+      else largePlaced.push({ pos: c.placement.worldPos, radius: c.minClear });
+    }
+
+    const survivors = candidates
+      .filter((c) => !rejectedLarge.has(c))
+      .sort((a, b) => a.dist - b.dist)
+      .slice(0, maxBudget);
+
+    const list: Placement[] = [];
+    const nextObstacles: Obstacle[] = [];
+    for (const s of survivors) {
+      list.push(s.placement);
+      if (s.isTree && s.dist < 34) {
+        const id = s.placement.species;
+        const trunkR = id === 'banyan' ? 0.95 : id === 'bamboo' ? 0.55 : 0.34;
+        nextObstacles.push({ base: s.placement.worldPos, height: 3.4 * s.placement.scale, radius: trunkR * s.placement.scale });
+      }
+    }
 
     this.placements = list;
     this.treeObstacles = nextObstacles;
@@ -448,10 +651,17 @@ export class PlanetEcologyLayer {
     wood: number,
     hSea: number,
     temperature: number,
+    prevLod?: number,
   ): { id: string; lod: number } | null {
-    // 大树 3 级 LOD（>38m L2 / >18m L1 / ≤18m L0），兼顾近景细腻与远环高效渲染
-    const treeLod = distFromCam > 38 ? 2 : distFromCam > 18 ? 1 : 0;
-    const smallLod = distFromCam > 12 ? 1 : 0;
+    // 大树 3 级 LOD 带滞回窗口（2↔1: 40/46 m, 1↔0: 18/24 m），消除行走/横移时树枝跳变
+    let treeLod: number;
+    if (prevLod === 0) treeLod = distFromCam > 46 ? 2 : distFromCam > 24 ? 1 : 0;
+    else if (prevLod === 1) treeLod = distFromCam > 46 ? 2 : distFromCam < 18 ? 0 : 1;
+    else if (prevLod === 2) treeLod = distFromCam < 18 ? 0 : distFromCam < 40 ? 1 : 2;
+    else treeLod = distFromCam > 42 ? 2 : distFromCam > 20 ? 1 : 0;
+    const smallLod = prevLod === 0
+      ? (distFromCam > 16 ? 1 : 0)
+      : (distFromCam > 12 ? 1 : 0);
 
     if (biome === 'arid-desert') {
       if (outerTreeOnly || hSea < 0.8) return null;
@@ -482,11 +692,15 @@ export class PlanetEcologyLayer {
     // 以下陆地群系严格位于海平面 0.8 m 以上
     if (hSea < 0.8) return null;
 
+    // Align tree presence with the shared woodland field (0.15 + 0.85 * wood) so distant forests stay forested up close.
+    const woodAllow = 0.15 + 0.85 * wood;
+
     if (biome === 'tropical-coast') {
-      if (r < 0.24) return pickAvailable('palm', treeLod);
-      if (r < 0.36) return pickAvailable('banyan', treeLod);
-      if (r < 0.48) return pickAvailable('flame', treeLod);
-      if (r < 0.54) return pickAvailable('willow', treeLod);
+      const canTree = rVar < woodAllow;
+      if (canTree && r < 0.24) return pickAvailable('palm', treeLod);
+      if (canTree && r < 0.36) return pickAvailable('banyan', treeLod);
+      if (canTree && r < 0.48) return pickAvailable('flame', treeLod);
+      if (canTree && r < 0.54) return pickAvailable('willow', treeLod);
       if (outerTreeOnly) return null;
       if (r < 0.66) return pickAvailable('pandanus', smallLod);
       if (r < 0.74) return pickAvailable('beach-rose', smallLod);
@@ -497,11 +711,30 @@ export class PlanetEcologyLayer {
     }
 
     if (biome === 'alpine-conifer') {
-      if (r < 0.27) return pickAvailable(pickFrom(PINE_VARIANTS, rVar), treeLod);
-      if (r < 0.52) return pickAvailable(pickFrom(FIR_VARIANTS, rVar), treeLod);
-      if (r < 0.56) return pickAvailable('snag', treeLod);
+      const canTree = hSea <= 2400 && temperature >= 0.28 && rVar < woodAllow;
+      // 林核密林：深翠冷杉/黑松为主，保留稀疏枯木，错落起伏
+      if (wood >= 0.46) {
+        if (canTree && r < 0.30) return pickAvailable(pickFrom(PINE_VARIANTS, rVar), treeLod);
+        if (canTree && r < 0.56) return pickAvailable(pickFrom(FIR_VARIANTS, rVar), treeLod);
+        if (canTree && r < 0.60) return pickAvailable('snag', treeLod);
+        if (outerTreeOnly) return null;
+        if (r < 0.72) return pickAvailable('nurse-log', smallLod);
+        return pickAvailable(pickFrom(ALPINE_CANOPY_FLOOR, rVar), smallLod);
+      }
+      // 羽化林缘（0.22–0.46）：混入明亮白桦与矮幼苗层层过渡，打破高树直接立在秃草地上的生硬感
+      if (wood >= 0.22) {
+        if (canTree && r < 0.16) return pickAvailable(pickFrom(PINE_VARIANTS, rVar), treeLod);
+        if (canTree && r < 0.28) return pickAvailable(pickFrom(FIR_VARIANTS, rVar), treeLod);
+        if (canTree && r < 0.42) return pickAvailable(pickFrom(BIRCH_VARIANTS, rVar), treeLod);
+        if (outerTreeOnly) return null;
+        if (r < 0.58) return pickAvailable('sapling', smallLod);
+        if (r < 0.72) return pickAvailable(rVar < 0.5 ? 'berries' : 'hydrangea', smallLod);
+        return pickAvailable(pickFrom(ALPINE_EDGE_SKIRT, rVar), smallLod);
+      }
+      // 自然可穿行阳光林窗（< 0.22）：刻意留空高树，点缀草甸野花与暖阳石块
       if (outerTreeOnly) return null;
-      return pickAvailable(pickFrom(ALPINE_UNDERSTORY, rVar), smallLod);
+      if (r < 0.08 && wood > 0.14) return pickAvailable('sapling', smallLod);
+      return pickAvailable(pickFrom(ALPINE_GLADE_FLORA, rVar), smallLod);
     }
 
     if (biome === 'broadleaf-woodland') {
@@ -645,7 +878,7 @@ export class PlanetEcologyLayer {
       this.tmpQuat.setFromUnitVectors(this.tmpUp, this.tmpNorm);
       this.tmpYaw.setFromAxisAngle(this.tmpNorm, item.yaw);
       this.tmpQuat.premultiply(this.tmpYaw);
-      this.tmpScale.setScalar(item.scale);
+      this.tmpScale.setScalar(item.scale * this.altScale);
       this.tmpMat.compose(this.tmpPos, this.tmpQuat, this.tmpScale);
       for (const m of meshes) m.setMatrixAt(i, this.tmpMat);
     }
@@ -661,6 +894,9 @@ export class PlanetEcologyLayer {
     this.anchorDir = null;
     this.anchorPos = null;
     this.anchorGroundKey = undefined;
+    this.anchorTileRev = undefined;
+    this.lodMemory.clear();
+    this.altScale = 1;
     this.placements = [];
     this.treeObstacles = [];
     this.activeBiome = null;

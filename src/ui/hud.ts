@@ -9,6 +9,7 @@ export interface HudElements {
   readonly help: HTMLElement | null;
   readonly target: HTMLElement | null;
   readonly banner: HTMLElement | null;
+  readonly onOpenKeybindings?: () => void;
 }
 
 interface StatsDom {
@@ -38,6 +39,8 @@ interface TargetDom {
 interface HelpChip {
   readonly key?: string;
   readonly label: string;
+  readonly prefix?: string;
+  readonly onClick?: () => void;
 }
 
 const fmt = (v: number): string => {
@@ -226,11 +229,23 @@ export class Hud {
       this.statsDom.mode.textContent = modeText(flight, diving);
 
       const rateTag = s.clockRate !== 1 ? ` · 时间 ${s.clockRate}×` : '';
-      this.statsDom.sub.textContent = s.sector
-        ? `${s.sector.galaxy ?? '星系际空间'} · 恒星 ${s.sector.kelvin} K${rateTag}`
-        : s.utc
-          ? `${s.utc.replace('T', ' ').slice(0, 16)} UTC · ${s.clockRate}×`
-          : `${origin} · 时间 ×${s.clockRate}`;
+      const biomeTag = s.biomeLabel ? ` · ${s.biomeLabel}` : '';
+      const solarOrigin = !source
+        ? '不可着陆'
+        : source.observedWeight > 0
+          ? '星历近似 · 局部测高'
+          : source.provenance === 'derived'
+            ? '星历近似 · 测高衍生'
+            : source.provenance === 'synthetic'
+              ? '合成 DEM'
+              : '星历近似 · 地表生成';
+      this.statsDom.sub.textContent = s.utc && s.sector
+        ? `${s.sector.galaxy ?? '太阳系'} · 恒星 ${s.sector.kelvin} K · ${solarOrigin}${biomeTag}${rateTag}`
+        : s.sector
+          ? `${s.sector.galaxy ?? '星系际空间'} · 恒星 ${s.sector.kelvin} K${biomeTag}${rateTag}`
+          : s.utc
+            ? `${s.utc.replace('T', ' ').slice(0, 16)} UTC · ${solarOrigin}${biomeTag}${rateTag}`
+            : `${origin}${biomeTag} · 时间 ×${s.clockRate}`;
 
       if (s.water && swimming) {
         this.statsDom.m1Label.textContent = diving ? '下潜' : '水深';
@@ -276,42 +291,42 @@ export class Hud {
 
       if (this.expanded) {
         const lines = [
-          `UNIVERSE EXPLORER   ${state.bodyName}`,
+          `扎啤宇宙 · ${state.bodyName}`,
           ...(s.sector
-            ? [`${s.sector.galaxy ?? '星系际空间'}  ·  参考恒星 ${s.sector.kelvin} K  ·  近星缓存 ${s.sector.stars}`]
+            ? [`${s.sector.galaxy ?? '星系际空间'} · 参考恒星 ${s.sector.kelvin} K · 近星缓存 ${s.sector.stars}`]
             : []),
           ...(s.utc
             ? [`${s.utc.replace('T', ' ').slice(0, 19)} UTC · ${s.clockRate}× · 近似星历`]
             : [`仿真时间 ×${s.clockRate}`]),
-          `${origin}${s.utc && source ? ' · 材质合成' : ''}`,
-          `view      ${presetId ?? 'FREE'}   ${modeUpper}${flight.grounded ? ' / grounded' : ''}`,
+          `${origin}${s.biomeLabel ? ' · ' + s.biomeLabel : ''}${s.utc && source ? ' · 材质合成' : ''}`,
+          `视角 / 模式  ${presetId ?? '自由'} · ${modeText(flight, diving)}${flight.grounded ? ' / 接地' : ''}`,
           ...(s.landable
             ? [
-                `pos       ${lat.toFixed(2)}° lat  ${lon.toFixed(2)}° lon`,
-                `altitude  ${fmt(flight.altitudeAboveGround)} m AGL   ${fmt(state.altitude)} m R`,
+                `经纬坐标     ${lat.toFixed(2)}° / ${lon.toFixed(2)}°`,
+                `离地 / 半径  ${fmt(flight.altitudeAboveGround)} m AGL · ${fmt(state.altitude)} m R`,
               ]
-            : [`距中心    ${rangeLabel(Math.hypot(...state.cameraPos))}`]),
+            : [`距中心       ${rangeLabel(Math.hypot(...state.cameraPos))}`]),
           ...(s.water && swimming
-            ? [`水深      ${fmt(s.water.depth)} m  ·  下潜 ${fmt(s.water.eyeDepth)} m`]
+            ? [`水深 / 下潜  ${fmt(s.water.depth)} m · ${fmt(s.water.eyeDepth)} m`]
             : s.water && flight.altitudeAboveGround - s.water.depth < 1000
-              ? [`下方水深  ${fmt(s.water.depth)} m`]
+              ? [`下方水深     ${fmt(s.water.depth)} m`]
               : []),
-          `speed     ${flight.speed > 9.46e11 ? (flight.speed / LY).toFixed(4) + ' ly/s' : fmt(flight.speed) + ' m/s'}  ×${flight.speedScale.toFixed(2)}`,
+          `飞行速度     ${flight.speed > 9.46e11 ? (flight.speed / LY).toFixed(4) + ' ly/s' : fmt(flight.speed) + ' m/s'}  ×${flight.speedScale.toFixed(2)}`,
           ...(s.landable
-            ? [`ground    ${fmt(flight.groundHeight)} m  L${flight.groundLevel}  ${flight.groundKey ?? '-'}`]
+            ? [`脚下高程     ${fmt(flight.groundHeight)} m · L${flight.groundLevel} ${flight.groundKey ?? '-'}`]
             : []),
-          `solar     ${state.sunElevationDeg.toFixed(1)}°  t=${state.simTime.toFixed(0)} s`,
-          `渲染设备  ${s.backend.actual.toUpperCase()}  ${gpuName || '设备信息不可用'}`,
+          `太阳高度     ${state.sunElevationDeg.toFixed(1)}° · t=${state.simTime.toFixed(0)} s`,
+          `渲染设备     ${s.backend.actual.toUpperCase()} · ${gpuName || '设备信息不可用'}`,
           ...(s.landable
             ? [
-                `tiles     ${t.renderTiles} render  ${t.desiredLeaves} leaves  ${t.cacheEntries} cached`,
-                `queue     ${t.running} run  ${t.queued} queued  ${t.pending} pending`,
+                `地形瓦片     渲染 ${t.renderTiles} · 目标 ${t.desiredLeaves} · 缓存 ${t.cacheEntries}`,
+                `异步队列     运行 ${t.running} · 排队 ${t.queued} · 待定 ${t.pending}`,
               ]
             : []),
-          `gpu       ${(s.gpuBytes / 1048576).toFixed(1)} MiB  ${s.drawCalls} draws  ${s.triangles} tris`,
-          `frame     p50 ${s.frameTimeMs.p50.toFixed(2)}  p95 ${s.frameTimeMs.p95.toFixed(2)} ms`,
-          `gpu       ${s.gpuFrameMs > 0 ? s.gpuFrameMs.toFixed(2) + ' ms' : 'n/a (timestamp query)'}`,
-          `debug     ${s.debugMode}  ·  1/2/3 材质`,
+          `显存 / 绘制  ${(s.gpuBytes / 1048576).toFixed(1)} MiB · ${s.drawCalls} 批次 · ${s.triangles} 三角面`,
+          `帧耗时       p50 ${s.frameTimeMs.p50.toFixed(2)} · p95 ${s.frameTimeMs.p95.toFixed(2)} ms`,
+          `GPU 耗时     ${s.gpuFrameMs > 0 ? s.gpuFrameMs.toFixed(2) + ' ms' : '当前后端不支持'}`,
+          `着色调试     ${s.debugMode} · 1/2/3 切换`,
         ];
         this.statsDom.telemetry.textContent = lines.join('\n');
       }
@@ -327,13 +342,23 @@ export class Hud {
       const f = state.inspection;
       this.focus.hidden = !f;
       if (f) {
-        const locked = state.target.id === f.targetId;
-        this.focus.classList.toggle('locked', locked);
-        this.focus.style.left = `${100 * f.x}%`;
-        this.focus.style.top = `${100 * f.y}%`;
-        this.focus.dataset.hint =
-          `${f.name}   ${rangeLabel(f.distance)}\n` +
-          (locked ? '已选定' : f.remote ? 'X  选择此星系的行星 b' : 'X  选择此天体');
+        if (f.kind === 'subject') {
+          this.focus.classList.toggle('locked', !!f.hasCloseup);
+          this.focus.style.left = `${100 * f.x}%`;
+          this.focus.style.top = `${100 * f.y}%`;
+          this.focus.dataset.hint =
+            `${f.name}   ${rangeLabel(f.distance)}` +
+            (f.trait ? `\n${f.trait}` : '') +
+            `\n${f.hasCloseup ? 'X  更新特写记录' : 'X  拍摄特写并收录'}`;
+        } else {
+          const locked = state.target.id === f.targetId;
+          this.focus.classList.toggle('locked', locked);
+          this.focus.style.left = `${100 * f.x}%`;
+          this.focus.style.top = `${100 * f.y}%`;
+          this.focus.dataset.hint =
+            `${f.name}   ${rangeLabel(f.distance)}\n` +
+            (locked ? '已选定' : f.remote ? 'X  选择此星系的行星 b' : 'X  选择此天体');
+        }
       }
     }
 
@@ -381,7 +406,7 @@ export class Hud {
 
       if (crossing) {
         this.targetDom.meta.hidden = false;
-        this.targetDom.meta.textContent = `${sector.galaxy ?? '星系际空间'} · K 查看航线 · P 中断巡航`;
+        this.targetDom.meta.textContent = `${sector.galaxy ?? '星系际空间'} · G 对准 · K 查看航线 · P 中断巡航`;
       } else if (sector) {
         const bodies = sector.targets;
         const index = bodies.findIndex((b) => b.id === target.id);
@@ -389,13 +414,15 @@ export class Hud {
         if (selected) {
           this.targetDom.meta.hidden = false;
           this.targetDom.meta.textContent =
-            `${selected.type} · ${selected.landable ? '可着陆' : '不可着陆'} · V 切换 ${index + 1}/${bodies.length} · M 目录 · J 望远镜` +
+            `${selected.type} · ${selected.landable ? '可着陆' : '不可着陆'} · G 对准 · P 巡航 · V 切换 ${index + 1}/${bodies.length} · M 目录 · J 望远镜` +
             (sector.zoom > 1 ? ` ×${sector.zoom.toFixed(1)}` : '');
         } else {
-          this.targetDom.meta.hidden = true;
+          this.targetDom.meta.hidden = false;
+          this.targetDom.meta.textContent = 'G 对准 · P 巡航 · H 平视 · T 时间';
         }
       } else {
-        this.targetDom.meta.hidden = true;
+        this.targetDom.meta.hidden = false;
+        this.targetDom.meta.textContent = 'G 对准 · P 巡航 · H 平视 · T 时间';
       }
     }
   }
@@ -421,7 +448,7 @@ export class Hud {
       } else {
         groups.push([
           { key: 'WASD', label: diving ? '潜泳' : '游泳' },
-          { label: '按住 C 下潜' },
+          { prefix: '按住 ', key: 'C', label: ' 下潜' },
           { key: 'Space', label: '上浮' },
           { key: 'F', label: '起飞' },
           { key: 'Shift', label: '加速' },
@@ -431,9 +458,10 @@ export class Hud {
       groups.push([
         { key: 'WASD', label: '行走' },
         { key: 'Space', label: '跳跃' },
-        { key: 'Shift', label: '疾跑' },
         { key: 'C', label: '蹲低' },
+        { key: 'Shift', label: '疾跑' },
         { key: 'F', label: '起飞' },
+        { key: 'H', label: '平视' },
       ]);
     } else {
       groups.push([
@@ -441,42 +469,76 @@ export class Hud {
         { key: 'Space/C', label: '升降' },
         { key: 'Shift', label: '加速' },
         { key: '滚轮', label: '调速' },
-        { key: 'P', label: '巡航' },
+        { key: 'Q/E', label: '转向' },
       ]);
     }
 
-    if (state.sector && flight.mode === 'fly') {
+    if (flight.mode === 'fly' && state.sector) {
       groups.push([
-        { key: 'M', label: '目录' },
-        { key: 'K', label: '星图' },
-        { key: 'Y', label: '扫描' },
-        { key: 'U', label: '图鉴' },
-        { key: 'O', label: '拍照' },
+        { key: 'G', label: '对准' },
+        { key: 'P', label: '巡航' },
+        { key: 'V', label: '切目标' },
+        { key: '右键/L', label: '检视' },
+        { key: 'J', label: '望远镜' },
+        { key: 'B', label: '母星' },
         { key: 'Z', label: state.sector.drive ? '关闭星际' : '星际飞行' },
-        { key: 'I', label: '仪表' },
-      ]);
-    } else {
-      groups.push([
-        { key: 'Y', label: '扫描' },
-        { key: 'U', label: '图鉴' },
-        { key: 'O', label: '拍照' },
         { key: 'H', label: '平视' },
         { key: 'T', label: '时间' },
-        { key: 'I', label: '仪表' },
       ]);
+    } else if (flight.mode === 'fly') {
+      groups.push([
+        { key: 'G', label: '对准' },
+        { key: 'P', label: '巡航' },
+        { key: '右键/L', label: '检视' },
+        { key: 'H', label: '平视' },
+        { key: 'T', label: '时间' },
+        { key: 'N', label: '静音' },
+      ]);
+    } else {
+      const exploreChips: HelpChip[] = [];
+      if (state.sector) {
+        exploreChips.push({ key: 'M', label: '目录' }, { key: 'K', label: '星图' });
+      }
+      exploreChips.push(
+        { key: 'Y', label: '扫描' },
+        { key: 'T', label: '时间' },
+        { key: 'N', label: '静音' },
+      );
+      groups.push(exploreChips);
     }
 
-    groups.push([{ key: 'F2', label: '净屏' }]);
+    groups.push([
+      { key: 'I', label: '仪表' },
+      { key: 'F2', label: '净屏' },
+      {
+        key: ',',
+        label: '全部键位',
+        ...(this.el.onOpenKeybindings ? { onClick: this.el.onOpenKeybindings } : {}),
+      },
+    ]);
     groups.forEach((group, groupIdx) => {
       if (groupIdx > 0) host.append(el('span', 'help-sep'));
       for (const chip of group) {
-        const item = el('span', 'help-item');
-        if (chip.key) {
-          const kbd = el('kbd', undefined, chip.key);
-          item.append(kbd);
+        if (chip.onClick) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'help-key-btn';
+          if (chip.prefix) btn.append(document.createTextNode(chip.prefix));
+          if (chip.key) btn.append(el('kbd', undefined, chip.key));
+          btn.append(document.createTextNode(chip.label));
+          btn.addEventListener('click', (ev) => {
+            ev.stopPropagation();
+            btn.blur();
+            chip.onClick?.();
+          });
+          host.append(btn);
+        } else {
+          const item = el('span', 'help-item');
+          if (chip.prefix) item.append(document.createTextNode(chip.prefix));
+          if (chip.key) item.append(el('kbd', undefined, chip.key));
+          item.append(document.createTextNode(chip.label));
+          host.append(item);
         }
-        item.append(document.createTextNode(chip.label));
-        host.append(item);
       }
     });
   }

@@ -59,6 +59,8 @@ export class UnderwaterOptics {
   readonly time = uniform(0).setGroup(renderGroup);
   readonly up = uniform(new Vector3(0, 1, 0)).setGroup(renderGroup);
   readonly sunDir = uniform(new Vector3(0, 1, 0)).setGroup(renderGroup);
+  readonly forward = uniform(new Vector3(0, 0, -1)).setGroup(renderGroup);
+  readonly cameraPhase = uniform(new Vector3(0, 0, 0)).setGroup(renderGroup);
 
   update(
     isSubmerged: boolean,
@@ -66,11 +68,20 @@ export class UnderwaterOptics {
     upDir: Vec3,
     sunDirection: Vec3,
     timeSec: number,
+    forwardDir?: Vec3,
+    cameraPos?: Vec3,
   ): void {
     this.submerged.value = isSubmerged ? 1 : 0;
     this.eyeDepth.value = Math.max(0, eyeDepthMeters);
     this.up.value.set(upDir[0], upDir[1], upDir[2]);
     this.sunDir.value.set(sunDirection[0], sunDirection[1], sunDirection[2]);
+    if (forwardDir) this.forward.value.set(forwardDir[0], forwardDir[1], forwardDir[2]);
+    if (cameraPos) {
+      // Float64 周期取模后锚定焦散到世界坐标，避免游泳平移时焦散随镜头漂移
+      const period = Math.PI * 20;
+      const wrap = (v: number) => (((v * 0.85) % period) + period) % period;
+      this.cameraPhase.value.set(wrap(cameraPos[0]), wrap(cameraPos[1]), wrap(cameraPos[2]));
+    }
     this.time.value = timeSec;
     const mu = upDir[0] * sunDirection[0] + upDir[1] * sunDirection[1] + upDir[2] * sunDirection[2];
     const t = Math.max(0, Math.min(1, (mu + 0.12) / 0.33));
@@ -88,20 +99,24 @@ export class UnderwaterOptics {
       const dist = length(positionWorld);
       const ray = normalize(positionWorld);
 
-      // 与 ocean.ts 对齐的水体散射雾底色（随眼深与视线仰角柔和变化）
-      const scatterBase = vec3(0.008, 0.155, 0.205)
-        .mul(this.day.mul(0.95).add(0.05))
-        .mul(exp(this.eyeDepth.mul(-0.032)));
-      const haze = scatterBase.mul(dot(ray, this.up).mul(0.45).add(0.96));
+      // 与 ocean.ts 完全对齐的水体散射雾底色与 Beer-Lambert 吸收系数
+      const scatterBase = vec3(0.004, 0.126, 0.175)
+        .mul(this.day.mul(0.97).add(0.03))
+        .mul(exp(this.eyeDepth.mul(-0.036)));
+      const light = max(smoothstep(14, 50, this.eyeDepth), float(1).sub(this.day));
+      const cone = smoothstep(0.52, 0.98, dot(ray, this.forward));
+      const lampPower = light.mul(cone.mul(0.9).add(0.1));
+      const haze = scatterBase.mul(dot(ray, this.up).mul(0.48).add(0.96))
+        .add(vec3(0.003, 0.026, 0.042).mul(lampPower));
 
-      // 局部水深与 Beer-Lambert 光谱吸收（红光衰减较快，去刺眼高饱和、柔和融入青绿水体）
+      // 局部水深与 Beer-Lambert 光谱吸收（与 ocean.ts 同步，消除珊瑚/鱼群与海床亮度割裂）
       const localDepth = max(float(0), this.eyeDepth.sub(dot(positionWorld, this.up)));
-      const depthAbsorb = exp(vec3(-0.115, -0.032, -0.022).mul(localDepth.min(35)));
-      const viewT = exp(vec3(-0.135, -0.048, -0.032).mul(dist));
+      const depthAbsorb = exp(vec3(-0.19, -0.062, -0.041).mul(localDepth.min(35)));
+      const viewT = exp(vec3(-0.19, -0.062, -0.041).mul(dist));
 
-      // 柔和动态焦散波纹投射到朝向水面的珊瑚/鱼背上
+      // 柔和动态焦散波纹投射到朝向水面的珊瑚/鱼背上（锚定世界坐标相位）
       const upFace = clamp(dot(normalize(normalWorld), this.up), 0, 1);
-      const p = positionWorld.mul(0.85);
+      const p = positionWorld.mul(0.85).add(this.cameraPhase);
       const tSlow = this.time.mul(0.9);
       const cWaveA = sin(p.x.mul(1.7).add(p.z.mul(1.2)).add(tSlow))
         .add(sin(p.z.mul(1.9).sub(p.x.mul(0.9)).sub(tSlow.mul(0.8))));
@@ -112,11 +127,13 @@ export class UnderwaterOptics {
         .mul(float(1).sub(smoothstep(10, 28, dist)))
         .mul(this.day);
 
-      // 柔化水下光比：压缩过度刺眼的直射对比并注入青碧环境散射底色，让模型与海床色调完全一体
+      // 柔化水下光比：自动潜水探照灯补光保证深海/夜间珊瑚与鱼群同海床协调可见
+      const diveLift = vec3(0.022, 0.075, 0.095).mul(lampPower).mul(exp(dist.mul(-0.08)));
       const softLit = lit
-        .mul(bio ? float(0.84) : float(0.66))
+        .mul(bio ? float(0.88) : float(0.72))
         .mul(depthAbsorb)
-        .add(scatterBase.mul(bio ? float(0.28) : float(0.34)))
+        .add(scatterBase.mul(bio ? float(0.30) : float(0.36)))
+        .add(diveLift)
         .mul(causticMask.mul(0.48).add(0.92));
 
       // 潜入水下：随视线距离平滑融入青碧水下散射雾

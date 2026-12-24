@@ -7,7 +7,14 @@
  *   - BookmarkModal 自注入 scoped <style>，呼应深空毛玻璃美学，零耦合 ExplorerApp，通过 BookmarkHost 回调联动引擎。
  */
 
+import type { FlightMode } from '../controls/flight.ts';
 import type { WeatherOverride } from '../render/weather.ts';
+import {
+  enrichObservationWithWonders,
+  type BookmarkObservation,
+} from '../universe/observationFacts.ts';
+
+export type { BookmarkObservation };
 
 export type Vec3Tuple = readonly [number, number, number];
 
@@ -16,6 +23,7 @@ interface SavedView {
   readonly simTime?: number;
   readonly zoom?: number;
   readonly relief?: 'impacts/1' | 'impacts/2' | 'ice-rifts/1';
+  readonly flightMode?: FlightMode;
 }
 
 export interface ExplorerBookmark extends SavedView {
@@ -33,6 +41,7 @@ export interface ExplorerBookmark extends SavedView {
   readonly weatherMode: WeatherOverride;
   readonly fovDeg: number;
   readonly thumbnailDataUrl?: string;
+  readonly observation?: BookmarkObservation;
 }
 
 export interface ExplorerBookmarkInput extends SavedView {
@@ -50,6 +59,7 @@ export interface ExplorerBookmarkInput extends SavedView {
   readonly weatherMode: WeatherOverride;
   readonly fovDeg: number;
   readonly thumbnailDataUrl?: string;
+  readonly observation?: BookmarkObservation;
 }
 
 export interface StorageLike {
@@ -75,6 +85,7 @@ export interface BookmarkImportResult {
 export interface BookmarkCaptureContext extends SavedView {
   readonly bodyId: string;
   readonly bodyName: string;
+  readonly bodyStyle?: string;
   readonly starId?: string;
   readonly position: Vec3Tuple;
   readonly forward: Vec3Tuple;
@@ -82,6 +93,7 @@ export interface BookmarkCaptureContext extends SavedView {
   readonly sunElevationDeg: number;
   readonly weatherMode: WeatherOverride;
   readonly fovDeg: number;
+  readonly observation?: BookmarkObservation;
 }
 
 export interface BookmarkHost {
@@ -89,6 +101,7 @@ export interface BookmarkHost {
   renderFreshFrame?(): void;
   getCanvas?(): HTMLCanvasElement | null;
   onTeleport(bookmark: ExplorerBookmark): void;
+  onNavigate?(bookmark: ExplorerBookmark): boolean;
   onToast?(message: string): void;
 }
 
@@ -160,12 +173,59 @@ function sanitizeThumbnail(raw: unknown): string | undefined {
   return raw;
 }
 
+function sanitizeObservation(raw: unknown): BookmarkObservation | undefined {
+  if (typeof raw !== 'object' || raw === null) return undefined;
+  const o = raw as Record<string, unknown>;
+  const out: {
+    seed?: number;
+    distanceFromHomeLy?: number;
+    parentBodyId?: string;
+    parentName?: string;
+    parentAngularDeg?: number;
+    parentElevationDeg?: number;
+    ringedParent?: boolean;
+    hasHorizon?: boolean;
+    subjectId?: string;
+    subjectLabel?: string;
+    wonders?: string[];
+  } = {};
+  if (typeof o.seed === 'number' && Number.isFinite(o.seed)) out.seed = Math.round(o.seed);
+  if (typeof o.distanceFromHomeLy === 'number' && Number.isFinite(o.distanceFromHomeLy) && o.distanceFromHomeLy >= 0) {
+    out.distanceFromHomeLy = o.distanceFromHomeLy;
+  }
+  if (typeof o.parentBodyId === 'string' && o.parentBodyId.trim().length > 0) out.parentBodyId = o.parentBodyId.trim();
+  if (typeof o.parentName === 'string' && o.parentName.trim().length > 0) out.parentName = o.parentName.trim();
+  if (typeof o.parentAngularDeg === 'number' && Number.isFinite(o.parentAngularDeg) && o.parentAngularDeg >= 0) {
+    out.parentAngularDeg = o.parentAngularDeg;
+  }
+  if (typeof o.parentElevationDeg === 'number' && Number.isFinite(o.parentElevationDeg)) {
+    out.parentElevationDeg = clamp(o.parentElevationDeg, -90, 90);
+  }
+  if (o.ringedParent === true) out.ringedParent = true;
+  if (typeof o.hasHorizon === 'boolean') out.hasHorizon = o.hasHorizon;
+  if (typeof o.subjectId === 'string' && o.subjectId.trim().length > 0) out.subjectId = o.subjectId.trim();
+  if (typeof o.subjectLabel === 'string' && o.subjectLabel.trim().length > 0) out.subjectLabel = o.subjectLabel.trim();
+  if (Array.isArray(o.wonders)) {
+    const clean = o.wonders.filter((w): w is string => typeof w === 'string' && w.trim().length > 0).slice(0, 6);
+    if (clean.length > 0) out.wonders = clean;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 function cloneBookmark(bm: ExplorerBookmark): ExplorerBookmark {
   return {
     ...bm,
     position: [bm.position[0], bm.position[1], bm.position[2]],
     forward: [bm.forward[0], bm.forward[1], bm.forward[2]],
     up: [bm.up[0], bm.up[1], bm.up[2]],
+    ...(bm.observation
+      ? {
+          observation: {
+            ...bm.observation,
+            ...(bm.observation.wonders ? { wonders: [...bm.observation.wonders] } : {}),
+          },
+        }
+      : {}),
   };
 }
 
@@ -203,6 +263,7 @@ function validateBookmark(raw: unknown): ExplorerBookmark | null {
       : 'auto';
   const starId = typeof obj.starId === 'string' && obj.starId.trim().length > 0 ? obj.starId.trim() : undefined;
   const thumbnailDataUrl = sanitizeThumbnail(obj.thumbnailDataUrl);
+  const observation = sanitizeObservation(obj.observation);
 
   return {
     id,
@@ -221,9 +282,12 @@ function validateBookmark(raw: unknown): ExplorerBookmark | null {
     ...(typeof obj.zoom === 'number' && Number.isFinite(obj.zoom) ? { zoom: clamp(obj.zoom, 1, 10) } : {}),
     ...(obj.relief === 'impacts/2' || obj.relief === 'impacts/1' || obj.relief === 'ice-rifts/1'
       ? { relief: obj.relief } : {}),
+    ...(obj.flightMode === 'fly' || obj.flightMode === 'walk' || obj.flightMode === 'swim'
+      ? { flightMode: obj.flightMode } : {}),
     weatherMode,
     fovDeg,
     ...(thumbnailDataUrl !== undefined ? { thumbnailDataUrl } : {}),
+    ...(observation !== undefined ? { observation } : {}),
   };
 }
 
@@ -675,6 +739,25 @@ const BOOKMARK_CSS = `
   border: 1px solid rgba(142, 202, 255, 0.24);
   color: #cde8ff;
 }
+.ue-bm-chip-wonder {
+  background: rgba(242, 198, 96, 0.18);
+  border-color: rgba(242, 206, 114, 0.48);
+  color: #ffe8a8;
+  font-weight: 600;
+}
+.ue-bm-wonders-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 22px;
+  font-size: 11.5px;
+  color: #ffe6a8;
+  background: rgba(42, 34, 14, 0.38);
+  border-bottom: 1px solid rgba(242, 206, 114, 0.2);
+}
+.ue-bm-wonders-bar[hidden] {
+  display: none;
+}
 .ue-bm-card-note {
   margin: 8px 0 0;
   font-size: 12px;
@@ -694,6 +777,7 @@ const BOOKMARK_CSS = `
   padding-top: 9px;
   border-top: 1px solid rgba(148, 206, 255, 0.12);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
@@ -731,6 +815,42 @@ export function captureCanvasThumbnail(
   }
 }
 
+/** 中心裁剪特写缩略图（精察收录专用，突出准星所瞄准的生物或地貌主体）。 */
+export function captureCanvasCloseupThumbnail(
+  canvas: HTMLCanvasElement | null | undefined,
+  cropRatio = 0.56,
+  maxWidth = 320,
+  maxHeight = 180,
+): string | undefined {
+  if (!canvas || typeof document === 'undefined') return undefined;
+  const cw = canvas.width;
+  const ch = canvas.height;
+  if (!cw || !ch || cw < 64 || ch < 64) {
+    return captureCanvasThumbnail(canvas, maxWidth, maxHeight);
+  }
+  try {
+    const targetAspect = maxWidth / maxHeight;
+    let srcW = Math.round(cw * Math.max(0.25, Math.min(1, cropRatio)));
+    let srcH = Math.round(srcW / targetAspect);
+    if (srcH > ch) {
+      srcH = Math.round(ch * Math.max(0.25, Math.min(1, cropRatio)));
+      srcW = Math.round(srcH * targetAspect);
+    }
+    const sx = Math.max(0, Math.floor((cw - srcW) * 0.5));
+    const sy = Math.max(0, Math.floor((ch - srcH) * 0.5));
+    const offscreen = document.createElement('canvas');
+    offscreen.width = maxWidth;
+    offscreen.height = maxHeight;
+    const ctx = offscreen.getContext('2d');
+    if (!ctx) return undefined;
+    ctx.drawImage(canvas, sx, sy, srcW, srcH, 0, 0, maxWidth, maxHeight);
+    const url = offscreen.toDataURL('image/jpeg', 0.78);
+    return sanitizeThumbnail(url);
+  } catch {
+    return captureCanvasThumbnail(canvas, maxWidth, maxHeight);
+  }
+}
+
 export class BookmarkModal {
   readonly store: BookmarkStore;
   private readonly toggleKey: string | null;
@@ -744,6 +864,7 @@ export class BookmarkModal {
   private importBox: HTMLElement | null = null;
   private importTextarea: HTMLTextAreaElement | null = null;
   private importFileInput: HTMLInputElement | null = null;
+  private wondersBar: HTMLElement | null = null;
   private gridHost: HTMLElement | null = null;
   private clearArmed = false;
   private statusTimer: number | null = null;
@@ -780,7 +901,7 @@ export class BookmarkModal {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.id = 'ue-bookmarks-toggle';
-    btn.textContent = `. 手账 ${this.store.count}`;
+    this.updateToggleButtonContent(btn, this.store.count);
     btn.addEventListener('click', this.onToggleClick);
     container.append(btn);
     this.toggleBtn = btn;
@@ -833,9 +954,12 @@ export class BookmarkModal {
     const pose = this.host.capturePose();
     this.host.renderFreshFrame?.();
     const thumbnailDataUrl = captureCanvasThumbnail(this.host.getCanvas?.());
-    const defaultTitle = `${pose.bodyName} · ${Math.round(pose.sunElevationDeg)}°`;
+    const enriched = pose.observation
+      ? enrichObservationWithWonders(pose.observation, this.store.list(), pose.bodyName, pose.bodyStyle)
+      : null;
+    const defaultTitle = enriched?.defaultTitle ?? `${pose.bodyName} · ${Math.round(pose.sunElevationDeg)}°`;
     const title = (customTitle ?? this.titleInput?.value ?? '').trim() || defaultTitle;
-    const note = (customNote ?? this.noteInput?.value ?? '').trim();
+    const note = (customNote ?? this.noteInput?.value ?? '').trim() || (enriched?.defaultNote ?? '');
 
     const created = this.store.add({
       title,
@@ -850,17 +974,20 @@ export class BookmarkModal {
       ...(pose.simTime !== undefined ? { simTime: pose.simTime } : {}),
       ...(pose.zoom !== undefined ? { zoom: pose.zoom } : {}),
       ...(pose.relief !== undefined ? { relief: pose.relief } : {}),
+      ...(pose.flightMode !== undefined ? { flightMode: pose.flightMode } : {}),
       weatherMode: pose.weatherMode,
       fovDeg: pose.fovDeg,
       ...(thumbnailDataUrl !== undefined ? { thumbnailDataUrl } : {}),
+      ...(enriched ? { observation: enriched.observation } : {}),
     });
 
     if (this.titleInput) this.titleInput.value = '';
     if (this.noteInput) this.noteInput.value = '';
     this.syncCount();
     if (this.isOpen) this.render();
-    this.setStatus(`已记录坐标书签「${created.title}」`);
-    this.host.onToast?.(`探索者手账 · 已保存「${created.title}」`);
+    const wonderTag = enriched && enriched.wonders.length > 0 ? ` · 奇观「${enriched.wonders[0]}」` : '';
+    this.setStatus(`已记录坐标书签「${created.title}」${wonderTag}`);
+    this.host.onToast?.(`探索者手账 · 已保存「${created.title}」${wonderTag}`);
     return created;
   }
 
@@ -878,6 +1005,29 @@ export class BookmarkModal {
     if (!this.gridHost || typeof document === 'undefined') return;
     const list = this.store.list();
     this.gridHost.textContent = '';
+
+    if (this.wondersBar) {
+      let maxDist = 0;
+      let maxAng = 0;
+      let ringCount = 0;
+      for (const bm of list) {
+        const obs = bm.observation;
+        if (!obs) continue;
+        if (obs.distanceFromHomeLy !== undefined && obs.distanceFromHomeLy > maxDist) {
+          maxDist = obs.distanceFromHomeLy;
+        }
+        if (obs.parentAngularDeg !== undefined && obs.parentAngularDeg > maxAng) {
+          maxAng = obs.parentAngularDeg;
+        }
+        if (obs.ringedParent) ringCount++;
+      }
+      const statParts: string[] = [];
+      if (ringCount > 0) statParts.push(`地表观星环 ${ringCount} 处`);
+      if (maxDist >= 0.5) statParts.push(`最远足迹 ${maxDist.toFixed(1)} 光年`);
+      if (maxAng >= 2) statParts.push(`最大母星视角 ${maxAng.toFixed(1)}°`);
+      this.wondersBar.hidden = statParts.length === 0;
+      this.wondersBar.textContent = statParts.length > 0 ? `✦ 个人探索奇观 · ${statParts.join('  ·  ')}` : '';
+    }
 
     if (list.length === 0) {
       const empty = document.createElement('div');
@@ -929,6 +1079,36 @@ export class BookmarkModal {
       fovChip.className = 'ue-bm-chip';
       fovChip.textContent = `FOV ${Math.round(bm.fovDeg)}°`;
       meta.append(bodyChip, sunChip, weatherChip, fovChip);
+      const obs = bm.observation;
+      if (obs) {
+        if (obs.wonders) {
+          for (const w of obs.wonders) {
+            const wc = document.createElement('span');
+            wc.className = 'ue-bm-chip ue-bm-chip-wonder';
+            wc.textContent = `✦ ${w}`;
+            meta.append(wc);
+          }
+        }
+        if (obs.distanceFromHomeLy !== undefined && obs.distanceFromHomeLy >= 0.5) {
+          const dc = document.createElement('span');
+          dc.className = 'ue-bm-chip';
+          dc.textContent = `距出生地 ${obs.distanceFromHomeLy.toFixed(1)} ly`;
+          meta.append(dc);
+        }
+        if (obs.parentAngularDeg !== undefined && obs.parentAngularDeg >= 2) {
+          const ac = document.createElement('span');
+          ac.className = 'ue-bm-chip';
+          const elev = obs.parentElevationDeg !== undefined ? ` · 仰角 ${obs.parentElevationDeg.toFixed(1)}°` : '';
+          ac.textContent = `母星 ${obs.parentAngularDeg.toFixed(1)}°${elev}`;
+          meta.append(ac);
+        }
+        if (obs.hasHorizon === true && obs.ringedParent === true) {
+          const hc = document.createElement('span');
+          hc.className = 'ue-bm-chip';
+          hc.textContent = '含地平线';
+          meta.append(hc);
+        }
+      }
 
       const note = document.createElement('p');
       note.className = 'ue-bm-card-note';
@@ -947,6 +1127,18 @@ export class BookmarkModal {
       goBtn.textContent = '回访此地 ↗';
       goBtn.addEventListener('click', () => this.teleport(bm.id));
 
+      actions.append(goBtn);
+      if (this.host.onNavigate) {
+        const navBtn = document.createElement('button');
+        navBtn.type = 'button';
+        navBtn.className = 'ue-bm-btn';
+        navBtn.textContent = '设为航向';
+        navBtn.addEventListener('click', () => {
+          if (this.host.onNavigate?.(bm)) this.close();
+        });
+        actions.append(navBtn);
+      }
+
       const renameBtn = document.createElement('button');
       renameBtn.type = 'button';
       renameBtn.className = 'ue-bm-btn';
@@ -963,7 +1155,7 @@ export class BookmarkModal {
         this.setStatus(`已移除书签「${bm.title}」`);
       });
 
-      actions.append(goBtn, renameBtn, delBtn);
+      actions.append(renameBtn, delBtn);
       body.append(title, meta, note, time, actions);
       card.append(body);
       this.gridHost.append(card);
@@ -987,6 +1179,7 @@ export class BookmarkModal {
     const input = document.createElement('input');
     input.type = 'text';
     input.className = 'ue-bm-input';
+    input.setAttribute('aria-label', '重命名书签标题');
     input.style.flex = '1';
     input.maxLength = MAX_TITLE_LEN;
     input.value = bm.title;
@@ -1003,8 +1196,15 @@ export class BookmarkModal {
       row.remove();
     });
     input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') save.click();
-      else if (e.key === 'Escape') row.remove();
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        save.click();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        row.remove();
+      }
     });
     row.append(input, save);
     body.insertBefore(row, titleEl.nextSibling);
@@ -1058,11 +1258,13 @@ export class BookmarkModal {
     titleInput.type = 'text';
     titleInput.className = 'ue-bm-input';
     titleInput.maxLength = MAX_TITLE_LEN;
+    titleInput.setAttribute('aria-label', '书签标题');
     titleInput.placeholder = '输入书签标题（留空自动生成天体+日照名）';
     const noteInput = document.createElement('input');
     noteInput.type = 'text';
     noteInput.className = 'ue-bm-input';
     noteInput.maxLength = MAX_NOTE_LEN;
+    noteInput.setAttribute('aria-label', '拍摄手记或坐标备注');
     noteInput.placeholder = '拍摄手记或坐标备注（可选）';
     const saveBtn = document.createElement('button');
     saveBtn.type = 'button';
@@ -1115,6 +1317,7 @@ export class BookmarkModal {
     importBox.hidden = true;
     const importTextarea = document.createElement('textarea');
     importTextarea.className = 'ue-bm-textarea';
+    importTextarea.setAttribute('aria-label', '导入手账 JSON 文本');
     importTextarea.placeholder = '粘贴手账导出的 JSON 内容，或选择 .json 文件导入…';
 
     const importActions = document.createElement('div');
@@ -1122,6 +1325,7 @@ export class BookmarkModal {
     const importFileInput = document.createElement('input');
     importFileInput.type = 'file';
     importFileInput.accept = '.json,application/json';
+    importFileInput.setAttribute('aria-label', '选择手账 JSON 文件导入');
     importFileInput.style.fontSize = '12px';
     importFileInput.addEventListener('change', this.onFileSelected);
 
@@ -1134,10 +1338,14 @@ export class BookmarkModal {
     importActions.append(importFileInput, importConfirm);
     importBox.append(importTextarea, importActions);
 
+    const wondersBar = document.createElement('div');
+    wondersBar.className = 'ue-bm-wonders-bar';
+    wondersBar.hidden = true;
+
     const gridHost = document.createElement('div');
     gridHost.className = 'ue-bm-grid';
 
-    dialog.append(header, captureBar, toolbar, importBox, gridHost);
+    dialog.append(header, captureBar, toolbar, importBox, wondersBar, gridHost);
     dialog.addEventListener('click', this.onBackdropClick);
     document.body.append(dialog);
 
@@ -1149,8 +1357,20 @@ export class BookmarkModal {
     this.importBox = importBox;
     this.importTextarea = importTextarea;
     this.importFileInput = importFileInput;
+    this.wondersBar = wondersBar;
     this.gridHost = gridHost;
     this.syncCount();
+  }
+
+  private updateToggleButtonContent(btn: HTMLButtonElement, count: number): void {
+    btn.textContent = '';
+    const kbd = document.createElement('kbd');
+    kbd.className = 'ue-nav-kbd';
+    kbd.textContent = '.';
+    const label = document.createElement('span');
+    label.textContent = `手账 ${count}`;
+    btn.append(kbd, label);
+    btn.setAttribute('aria-label', `探索者手账 ${count} 条（快捷键 .）`);
   }
 
   private syncCount(): void {
@@ -1159,7 +1379,7 @@ export class BookmarkModal {
       this.countEl.textContent = `${count} / ${this.store.maxItems}`;
     }
     if (this.toggleBtn) {
-      this.toggleBtn.textContent = `. 手账 ${count}`;
+      this.updateToggleButtonContent(this.toggleBtn, count);
     }
   }
 

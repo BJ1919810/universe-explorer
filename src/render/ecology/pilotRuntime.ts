@@ -816,6 +816,23 @@ export class PilotEcology {
     this.obstaclesCache = obstacles;
   }
 
+  /** 只读查询：返回当前未挂起的试点生态物种及最近世界坐标（供 Y 键扫描纳入 ECO-01B 植物）。 */
+  nearbySpecies(cameraPos: Vec3): { id: string; distance: number; worldPos: Vec3 }[] {
+    if (this.suspended || !this.root.visible) return [];
+    const nearest = new Map<string, { distance: number; worldPos: Vec3 }>();
+    for (let i = 0; i < this.placements.length; i++) {
+      const p = this.placements[i]!;
+      const worldPos = this.surface[i] ?? p.position;
+      const d = distance(worldPos, cameraPos);
+      if (d > 220) continue;
+      const prev = nearest.get(p.species);
+      if (prev === undefined || d < prev.distance) {
+        nearest.set(p.species, { distance: d, worldPos });
+      }
+    }
+    return [...nearest.entries()].map(([id, info]) => ({ id, distance: info.distance, worldPos: info.worldPos }));
+  }
+
   private unmountAll(): void {
     for (const batch of this.batches.values()) {
       for (const mesh of batch.meshes) { this.root.remove(mesh); mesh.dispose(); }

@@ -11,6 +11,12 @@ type V = Node<'vec3'>;
 type F = Node<'float'>;
 const legacySky = new Color(0x9dc4ff);
 const legacyGround = new Color(0x7a6444);
+const tmpParentCol = new Color();
+const tmpLunarSky = new Color();
+const tmpLunarGround = new Color();
+const tmpLunarBounce = new Color(0x101b32);
+const tmpStyleSky = new Color();
+const tmpStyleGround = new Color();
 
 const STYLE_FILL: Readonly<Record<string, { sky: number; ground: number; skyInt: number; ambInt: number }>> = {
   volcanic: { sky: 0xc87f5a, ground: 0x702c1b, skyInt: 1.45, ambInt: 0.34 },
@@ -69,23 +75,25 @@ export function updateSkyFill(sky:HemisphereLight, ambient:AmbientLight, up:Vec3
         ambient.intensity = enabled ? (0.32 + (ambTarget - 0.32) * nearSurface) : 0;
         sky.intensity = enabled ? (1.6 + (skyTarget * dayFactor - 1.6) * nearSurface) : 0;
         sky.position.set(tx * nearSurface, ty * nearSurface + (1 - nearSurface), tz * nearSurface);
-        const parentCol = new Color(
+        tmpParentCol.setRGB(
           Math.min(1, planetshine.color[0] * 1.12),
           Math.min(1, planetshine.color[1] * 1.12),
           Math.min(1, planetshine.color[2] * 1.12),
         );
-        const lunarSky = new Color(palette.sky).lerp(parentCol, ps);
-        const lunarGround = new Color(palette.ground).lerp(new Color(0x101b32), ps);
-        sky.color.copy(legacySky).lerp(lunarSky, nearSurface);
-        sky.groundColor.copy(legacyGround).lerp(lunarGround, nearSurface);
+        tmpLunarSky.setHex(palette.sky).lerp(tmpParentCol, ps);
+        tmpLunarGround.setHex(palette.ground).lerp(tmpLunarBounce, ps);
+        sky.color.copy(legacySky).lerp(tmpLunarSky, nearSurface);
+        sky.groundColor.copy(legacyGround).lerp(tmpLunarGround, nearSurface);
         return;
       }
       const dayFactor = 0.32 + 0.68 * ease(-0.12, 0.38, mu);
       ambient.intensity = enabled ? (0.32 + (palette.ambInt * dayFactor - 0.32) * nearSurface) : 0;
       sky.intensity = enabled ? (1.6 + (palette.skyInt * dayFactor - 1.6) * nearSurface) : 0;
       sky.position.set(up[0] * nearSurface, up[1] * nearSurface + (1 - nearSurface), up[2] * nearSurface);
-      sky.color.copy(legacySky).lerp(new Color(palette.sky), nearSurface);
-      sky.groundColor.copy(legacyGround).lerp(new Color(palette.ground), nearSurface);
+      tmpStyleSky.setHex(palette.sky);
+      tmpStyleGround.setHex(palette.ground);
+      sky.color.copy(legacySky).lerp(tmpStyleSky, nearSurface);
+      sky.groundColor.copy(legacyGround).lerp(tmpStyleGround, nearSurface);
       return;
     }
     ambient.intensity=enabled ? 0.32 : 0;
@@ -184,6 +192,9 @@ export function createScatterAir() {
     deck.wind.value.copy(air.clouds.wind.value);
     deck.spinAxis.value.copy(air.clouds.spinAxis.value);
     deck.shadowHeight.value=air.clouds.shadowHeight.value;
+    deck.shadowOrbit.value=air.clouds.shadowOrbit.value;
+    deck.densityScale.value=air.clouds.densityScale.value;
+    deck.cloudTint.value.copy(air.clouds.cloudTint.value);
     deck.metricY.value=air.clouds.metricY.value;
     optics.value.copy(air.rayleigh.value).multiplyScalar(air.scaleHeight.value);
     beta.value.copy(air.rayleigh.value).addScalar(1.45e-6);

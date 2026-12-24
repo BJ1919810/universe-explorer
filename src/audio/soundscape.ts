@@ -20,6 +20,11 @@ export interface SoundscapeFrame {
   readonly boost: boolean;
   readonly weather?: WeatherKind;
   readonly surfaceStyle?: SurfaceStyle;
+  readonly inRings?: number;
+  readonly reentry?: number;
+  readonly biome?: string | null;
+  readonly eyeDepth?: number;
+  readonly sunElevationDeg?: number;
 }
 
 export class CosmicSoundscape {
@@ -34,6 +39,9 @@ export class CosmicSoundscape {
   private rainGain: GainNode | null = null;
   private biomeGain: GainNode | null = null;
   private biomeOsc: OscillatorNode | null = null;
+  private ringGain: GainNode | null = null;
+  private reentryGain: GainNode | null = null;
+  private noiseBuf: AudioBuffer | null = null;
   private masterVolume = 0.8;
   private muted = false;
   private started = false;
@@ -154,6 +162,30 @@ export class CosmicSoundscape {
       biomeOsc.start();
       this.biomeOsc = biomeOsc;
       this.biomeGain = biomeGain;
+      this.noiseBuf = buf;
+
+      // 7. 行星环冰晶闪烁泛音通道
+      const ringOsc = ctx.createOscillator();
+      ringOsc.type = 'sine';
+      ringOsc.frequency.value = 1046.5;
+      const ringGain = ctx.createGain();
+      ringGain.gain.value = 0;
+      ringOsc.connect(ringGain).connect(master);
+      ringOsc.start();
+      this.ringGain = ringGain;
+
+      // 8. 高速再入大气层轰鸣通道
+      const reSrc = ctx.createBufferSource();
+      reSrc.buffer = buf;
+      reSrc.loop = true;
+      const reFilter = ctx.createBiquadFilter();
+      reFilter.type = 'lowpass';
+      reFilter.frequency.value = 420;
+      const reentryGain = ctx.createGain();
+      reentryGain.gain.value = 0;
+      reSrc.connect(reFilter).connect(reentryGain).connect(master);
+      reSrc.start();
+      this.reentryGain = reentryGain;
 
       this.started = true;
     } catch {
@@ -206,9 +238,25 @@ export class CosmicSoundscape {
     this.warpGain?.gain.setTargetAtTime(warpVol, now, 0.2);
     this.warpOsc?.frequency.setTargetAtTime(f.warp ? 261.63 + speedFactor * 140 : 196, now, 0.25);
 
-    // 局部降雨/沙尘沙沙声
-    const weatherVol = f.submerged ? 0 : f.weather === 'rain' ? 0.14 * f.airDensity : f.weather === 'dust' ? 0.09 * f.airDensity : 0;
+    // 局部降雨/沙尘/飘雪/余烬环境音
+    const weatherVol = f.submerged
+      ? 0
+      : f.weather === 'rain'
+        ? 0.14 * f.airDensity
+        : f.weather === 'dust'
+          ? 0.09 * f.airDensity
+          : f.weather === 'snow'
+            ? 0.055 * f.airDensity
+            : f.weather === 'embers'
+              ? 0.065 * f.airDensity
+              : 0;
     this.rainGain?.gain.setTargetAtTime(weatherVol, now, 0.25);
+
+    // 行星环冰晶微鸣 & 高速再入轰鸣
+    const ringAct = Math.max(0, Math.min(1, f.inRings ?? 0));
+    this.ringGain?.gain.setTargetAtTime(ringAct * 0.032, now, 0.28);
+    const reentryAct = Math.max(0, Math.min(1, f.reentry ?? 0));
+    this.reentryGain?.gain.setTargetAtTime(f.submerged ? 0 : reentryAct * 0.28, now, 0.12);
 
     // 火山星地壳低鸣（48 Hz）与冰原极光空灵高泛音（528 Hz）
     const nearGround = !f.submerged && f.airDensity > 0.25;
@@ -276,6 +324,138 @@ export class CosmicSoundscape {
     osc.connect(g).connect(this.master);
     osc.start(now);
     osc.stop(now + 0.09);
+  }
+
+  /** 分地表材质脚步声 */
+  playFootstep(surface: 'grass' | 'sand' | 'rock' | 'snow' | 'water'): void {
+    if (!this.started || !this.ctx || !this.master || !this.noiseBuf || this.muted || this.disposed) return;
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuf;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = surface === 'rock' ? 'bandpass' : 'lowpass';
+    filter.frequency.value =
+      surface === 'rock' ? 920 : surface === 'sand' ? 680 : surface === 'snow' ? 520 : surface === 'water' ? 1100 : 420;
+    filter.Q.value = surface === 'rock' ? 1.8 : 0.8;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.exponentialRampToValueAtTime(surface === 'water' ? 0.075 : 0.048, now + 0.012);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + (surface === 'water' ? 0.14 : 0.085));
+    src.connect(filter).connect(g).connect(this.master);
+    src.start(now, Math.random() * 1.4, 0.16);
+  }
+
+  /** 起跳轻风声 */
+  playJump(): void {
+    if (!this.started || !this.ctx || !this.master || this.muted || this.disposed) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(140, now);
+    osc.frequency.exponentialRampToValueAtTime(290, now + 0.11);
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.exponentialRampToValueAtTime(0.06, now + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.13);
+    osc.connect(g).connect(this.master);
+    osc.start(now);
+    osc.stop(now + 0.15);
+  }
+
+  /** 落地闷响（按垂直冲击速度缩放） */
+  playLand(impactSpeed: number): void {
+    if (!this.started || !this.ctx || !this.master || this.muted || this.disposed) return;
+    const strength = Math.max(0.25, Math.min(1, Math.abs(impactSpeed) / 10));
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(125, now);
+    osc.frequency.exponentialRampToValueAtTime(42, now + 0.14);
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.exponentialRampToValueAtTime(0.11 * strength, now + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.17);
+    osc.connect(g).connect(this.master);
+    osc.start(now);
+    osc.stop(now + 0.19);
+  }
+
+  /** 入水 / 出水扑通水花音 */
+  playSplash(entering: boolean): void {
+    if (!this.started || !this.ctx || !this.master || !this.noiseBuf || this.muted || this.disposed) return;
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuf;
+    const filter = this.ctx.createBiquadFilter();
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(entering ? 1200 : 750, now);
+    filter.frequency.exponentialRampToValueAtTime(entering ? 260 : 1400, now + 0.28);
+    filter.Q.value = 1.1;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now);
+    g.gain.exponentialRampToValueAtTime(entering ? 0.14 : 0.08, now + 0.03);
+    g.gain.exponentialRampToValueAtTime(0.0001, now + 0.34);
+    src.connect(filter).connect(g).connect(this.master);
+    src.start(now, Math.random() * 1.1, 0.36);
+  }
+
+  /** 巡航抵达提示音 */
+  playArrival(): void {
+    if (!this.started || !this.ctx || !this.master || this.muted || this.disposed) return;
+    const now = this.ctx.currentTime;
+    const notes = [392.0, 523.25, 659.25, 783.99];
+    notes.forEach((freq, i) => {
+      if (!this.ctx || !this.master) return;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.value = freq;
+      const t0 = now + i * 0.07;
+      g.gain.setValueAtTime(0.0001, t0);
+      g.gain.exponentialRampToValueAtTime(0.08, t0 + 0.035);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.75);
+      osc.connect(g).connect(this.master);
+      osc.start(t0);
+      osc.stop(t0 + 0.8);
+    });
+  }
+
+  /** 稀疏自然生物点缀声（海鸥 / 鲸歌 / 夜间虫鸣） */
+  playAmbientCue(kind: 'gull' | 'whale' | 'cricket'): void {
+    if (!this.started || !this.ctx || !this.master || this.muted || this.disposed) return;
+    const now = this.ctx.currentTime;
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    if (kind === 'gull') {
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(1650, now);
+      osc.frequency.exponentialRampToValueAtTime(1180, now + 0.32);
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.exponentialRampToValueAtTime(0.018, now + 0.06);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.38);
+      osc.connect(g).connect(this.master);
+      osc.start(now);
+      osc.stop(now + 0.42);
+    } else if (kind === 'whale') {
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(165, now);
+      osc.frequency.exponentialRampToValueAtTime(118, now + 1.35);
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.exponentialRampToValueAtTime(0.042, now + 0.28);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 1.55);
+      osc.connect(g).connect(this.master);
+      osc.start(now);
+      osc.stop(now + 1.6);
+    } else {
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(3420, now);
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.exponentialRampToValueAtTime(0.008, now + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 0.09);
+      osc.connect(g).connect(this.master);
+      osc.start(now);
+      osc.stop(now + 0.11);
+    }
   }
 
   dispose(): void {

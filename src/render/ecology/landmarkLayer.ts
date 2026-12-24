@@ -13,10 +13,11 @@
 
 import { Group, InstancedMesh, Matrix4, Quaternion, Vector3 } from 'three/webgpu';
 import { distance, normalize, type Vec3 } from '../../core/vec3.ts';
-import { type BodyShape, surfacePoint } from '../../planet/shape.ts';
+import { type BodyShape, surfaceCoordinates, surfacePoint } from '../../planet/shape.ts';
 import type { SurfaceStyle } from '../../universe/bodies.ts';
 import { AssetStore, type AssetHandle } from './assetStore.ts';
 import { GlbLoader, type GlbBatch, type LoadedGlb } from './glbAsset.ts';
+import type { MeshStandardNodeMaterial } from 'three/webgpu';
 import { pilotKey } from './pilotCatalog.ts';
 import { ATLAS_EXTRA_BY_KEY, ATLAS_SPECIES_BY_ID } from './atlasCatalog.ts';
 import { visitWorldGridCells, worldCellDir, worldCellHash } from './worldGrid.ts';
@@ -28,6 +29,10 @@ export interface LandmarkGround {
   readonly heightAt: (dir: Vec3) => number;
   readonly climateAt: (dir: Vec3, height: number) => { readonly temperature: number; readonly moisture: number };
   readonly groundKey?: string | null;
+  /** 可选：解析稳定高程（仅用于生态/地貌判定，不随粗网格 LOD 波动）。 */
+  readonly ruleHeightAt?: (dir: Vec3) => number;
+  /** 可选：TileManager 可见瓦片修订号，远景瓦片细化后平滑重贴地。 */
+  readonly tileRevision?: number;
   /** 排除 ECO-01B 冻结试点核心区，保障历史像素/实例验收零漂移。 */
   readonly exclusionCenter?: Vec3;
   readonly exclusionRadius?: number;
@@ -96,10 +101,14 @@ const pickLandLod = (id: string, dist: number): { id: string; lod: number } | nu
   return null;
 };
 
+export interface LandmarkOptions {
+  readonly onMaterial?: (material: MeshStandardNodeMaterial) => void;
+}
+
 export class LandmarkLayer {
   readonly root = new Group();
   private readonly store: AssetStore<LoadedGlb>;
-  private readonly loader = new GlbLoader();
+  private readonly loader: GlbLoader;
   private readonly layers = new Map<string, BatchLayer>();
   private readonly loading = new Set<string>();
   private readonly tmpMat = new Matrix4();
@@ -112,12 +121,18 @@ export class LandmarkLayer {
   private anchorDir: Vec3 | null = null;
   private anchorPos: Vec3 | null = null;
   private anchorGroundKey: string | null | undefined = undefined;
+  private anchorTileRev: number | undefined = undefined;
+  private anchorDensityScale: number | undefined = undefined;
   private placements: LandmarkPlacement[] = [];
   private generation = 0;
   private disposed = false;
   private readonly loadErrors: string[] = [];
 
-  constructor(private readonly scene: { add(o: Group): void; remove(o: Group): void }) {
+  constructor(
+    private readonly scene: { add(o: Group): void; remove(o: Group): void },
+    options: LandmarkOptions = {},
+  ) {
+    this.loader = new GlbLoader(options.onMaterial ? { onMaterial: options.onMaterial } : {});
     this.store = new AssetStore<LoadedGlb>({
       load: async (key) => {
         const record = ATLAS_EXTRA_BY_KEY.get(key);
@@ -126,7 +141,7 @@ export class LandmarkLayer {
       },
       dispose: (_key, resource) => resource.dispose(),
       measure: (resource) => resource.gpuBytes,
-      maxIdle: 0,
+      maxIdle: 24,
     });
     this.root.name = 'atlas-landmark-streaming';
     this.root.visible = false;
@@ -179,7 +194,7 @@ export class LandmarkLayer {
       return;
     }
 
-    const dir = normalize(cameraPos);
+    const dir = surfaceCoordinates(ground.shape, cameraPos).dir;
     const groundH = ground.heightAt(dir);
     const surfacePos = surfacePoint(ground.shape, dir, groundH);
 
@@ -193,16 +208,23 @@ export class LandmarkLayer {
       return;
     }
 
-    const groundRefined = ground.groundKey !== undefined && ground.groundKey !== this.anchorGroundKey;
+    const densityScale = ground.densityScale ?? 1;
+    const densityChanged = this.anchorDensityScale !== undefined && Math.abs(densityScale - this.anchorDensityScale) > 0.05;
+    const groundRefined =
+      (ground.groundKey !== undefined && ground.groundKey !== this.anchorGroundKey) ||
+      (ground.tileRevision !== undefined && ground.tileRevision !== this.anchorTileRev);
     const distFromAnchor = this.anchorPos === null ? Infinity : distance(surfacePos, this.anchorPos);
     const needsRebuild =
       this.anchorDir === null ||
       this.anchorPos === null ||
+      densityChanged ||
       (speed <= FAST_PAUSE_SPEED && (groundRefined || distFromAnchor > RECENTER_DIST));
 
     if (needsRebuild) {
       this.anchorPos = surfacePos;
       this.anchorGroundKey = ground.groundKey;
+      this.anchorTileRev = ground.tileRevision;
+      this.anchorDensityScale = densityScale;
       this.rebuildAround(dir, surfacePos, ground);
     }
 
@@ -224,7 +246,8 @@ export class LandmarkLayer {
   private rebuildAround(centerDir: Vec3, centerPos: Vec3, ground: LandmarkGround): void {
     this.anchorDir = centerDir;
 
-    const candidates: Array<{ dist: number; actualR: number; placement: LandmarkPlacement }> = [];
+    const candidates: Array<{ dist: number; priority: number; actualR: number; placement: LandmarkPlacement }> = [];
+    const ruleH = ground.ruleHeightAt ?? ground.heightAt;
     const sea = ground.seaLevel ?? -1e6;
     const maxBudget = Math.max(12, Math.min(MAX_INSTANCES, Math.round(MAX_INSTANCES * (ground.densityScale ?? 1))));
 
@@ -234,16 +257,17 @@ export class LandmarkLayer {
       const jx = 0.14 + worldCellHash(face, ix, iy, 37) * 0.72;
       const jy = 0.14 + worldCellHash(face, ix, iy, 71) * 0.72;
       const dir = worldCellDir(face, ix, iy, jx, jy, step);
-      const h = ground.heightAt(dir);
-      const hSea = h - sea;
+      const rH = ruleH(dir);
+      const hSea = rH - sea;
 
       if (ground.seaLevel !== null && hSea < -3.0) return;
 
+      const h = ground.heightAt(dir);
       const pos = surfacePoint(ground.shape, dir, h);
       const dist = distance(pos, centerPos);
-      if (dist > STREAM_RADIUS) return;
+      if (dist > STREAM_RADIUS || dist < 2.5) return;
 
-      const cli = ground.climateAt(dir, h);
+      const cli = ground.climateAt(dir, rH);
       const rPick = worldCellHash(face, ix, iy, 113);
       const id = this.pickSpecies(ground.style, ground.seaLevel !== null, hSea, cli.temperature, cli.moisture, rPick);
       if (id === null) return;
@@ -253,9 +277,6 @@ export class LandmarkLayer {
       const targetR = (TARGET_RADIUS[id] ?? 24) * (0.85 + worldCellHash(face, ix, iy, 149) * 0.35);
       const baseScale = Math.max(0.35, Math.min(1.6, targetR / rawRadius));
       const actualR = rawRadius * baseScale;
-
-      // 仅防刷在相机脚心内部，走近奇观山体时绝不中途消失
-      if (dist < Math.max(actualR * 0.72, 18)) return;
 
       if (
         ground.exclusionCenter !== undefined &&
@@ -276,18 +297,20 @@ export class LandmarkLayer {
       if (chosen === null) return;
 
       const yaw = worldCellHash(face, ix, iy, 181) * Math.PI * 2;
+      const priority = worldCellHash(face, ix, iy, 991);
       candidates.push({
         dist,
+        priority,
         actualR,
         placement: { species: chosen.id, lod: chosen.lod, worldPos: pos, normal: dir, yaw, scale: baseScale * fade },
       });
     });
 
-    candidates.sort((a, b) => a.dist - b.dist);
-    const list: LandmarkPlacement[] = [];
+    // Deterministic world-hash priority overlap rejection (approaching Mountain B never deletes Mountain A).
+    candidates.sort((a, b) => a.priority - b.priority);
+    const survivors: Array<{ dist: number; placement: LandmarkPlacement }> = [];
     const placed: Array<{ pos: Vec3; radius: number }> = [];
     for (const c of candidates) {
-      if (list.length >= maxBudget) break;
       let overlap = false;
       for (const p of placed) {
         if (distance(c.placement.worldPos, p.pos) < c.actualR + p.radius + 48) {
@@ -297,10 +320,10 @@ export class LandmarkLayer {
       }
       if (overlap) continue;
       placed.push({ pos: c.placement.worldPos, radius: c.actualR });
-      list.push(c.placement);
+      survivors.push({ dist: c.dist, placement: c.placement });
     }
-
-    this.placements = list;
+    survivors.sort((a, b) => a.dist - b.dist);
+    this.placements = survivors.slice(0, maxBudget).map((s) => s.placement);
     this.syncMeshes();
   }
 
@@ -312,7 +335,7 @@ export class LandmarkLayer {
     moisture: number,
     r: number,
   ): string | null {
-    if (style === 'volcanic') {
+    if (style === 'volcanic' || style === 'basalt') {
       return pickFrom(VOLCANIC_LANDMARKS, r);
     }
     if (style === 'martian') {
@@ -443,6 +466,7 @@ export class LandmarkLayer {
     this.anchorDir = null;
     this.anchorPos = null;
     this.anchorGroundKey = undefined;
+    this.anchorDensityScale = undefined;
     this.placements = [];
     this.root.visible = false;
     for (const layer of this.layers.values()) {

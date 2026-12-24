@@ -51,6 +51,7 @@ export interface DebugApi {
   weatherStatus(): ReturnType<ExplorerApp['weatherStatus']>;
   setWeatherMode(mode: Parameters<ExplorerApp['setWeatherMode']>[0]): ReturnType<ExplorerApp['setWeatherMode']>;
   ringsStatus(): ReturnType<ExplorerApp['ringsStatus']>;
+  transitionMetrics(): ReturnType<ExplorerApp['transitionMetrics']>;
   scannerStatus(): ReturnType<ExplorerApp['scannerStatus']>;
   bookmarksStatus(): ReturnType<ExplorerApp['bookmarksStatus']>;
   openBookmarks(open: boolean): void;
@@ -192,6 +193,7 @@ const stub = (err: unknown): DebugApi => ({
   weatherStatus: () => ({ visible: false, kind: 'clear' as const, override: 'auto' as const, particles: 0 }),
   setWeatherMode: () => ({ visible: false, kind: 'clear' as const, override: 'auto' as const, particles: 0 }),
   ringsStatus: () => null as unknown as ReturnType<ExplorerApp['ringsStatus']>,
+  transitionMetrics: () => ({ events: [], longFrames: [] }),
   scannerStatus: () => null as unknown as ReturnType<ExplorerApp['scannerStatus']>,
   bookmarksStatus: () => ({ open: false, count: 0, items: [] }),
   openBookmarks: () => undefined,
@@ -296,10 +298,21 @@ const boot = async (): Promise<void> => {
     worker.onerror=e=>{worker.terminate();reject(Error('银河索引生成失败 '+e.message));};
     worker.postMessage(seed);
   }) : Promise.resolve(undefined);
-  const solarPromise=needSolar ? Promise.all([
-    import('./universe/solar.ts'),
-    region('yosemite'),region('moon'),region('mars'),
-  ]).then(([module,earth,moon,mars])=>module.solarWorld(earth,moon,mars)) : Promise.resolve(undefined);
+  const SOLAR_PRESET_IDS = new Set([
+    'Valley', 'Trail', 'Earth', 'Moon', 'Mars', 'Jupiter', 'Saturn', 'Sun', 'Tycho', 'Olympus',
+    'SaturnRingEntry', 'SaturnRings', 'EarthOrbit', 'EarthCoast', 'MoonCopernicus', 'MoonEarthrise', 'MarsValles', 'JupiterBands',
+  ]);
+  const presetParam = params.get('preset');
+  const startBodyParam = params.get('body');
+  const blockOnSolarDem = legacySolar || (presetParam !== null && SOLAR_PRESET_IDS.has(presetParam)) || (startBodyParam !== null && startBodyParam.startsWith('sol:'));
+  const solarPromise=needSolar ? (
+    blockOnSolarDem
+      ? Promise.all([
+          import('./universe/solar.ts'),
+          region('yosemite'),region('moon'),region('mars'),
+        ]).then(([module,earth,moon,mars])=>module.solarWorld(earth,moon,mars))
+      : import('./universe/solar.ts').then((module)=>module.solarWorld([],[],[]))
+  ) : Promise.resolve(undefined);
   const [atlas,solarLoaded]=await Promise.all([atlasPromise,solarPromise]);
   const oblateFlag=params.get('shape')==='oblate';
   const syntheticFlag=!legacySolar && params.get('syntheticDem')==='1';
@@ -352,13 +365,17 @@ const boot = async (): Promise<void> => {
   }
   const epoch=app.system.ephemeris?.epochMs;
   const utc=params.get('utc');
-  if (epoch!==undefined && utc!==null) {
-    try {
-      if (!utc.endsWith('Z')) throw RangeError();
-      app.setTime((Date.parse(utc)-epoch)/1000);
-    } catch {
-      app.dispose();
-      throw RangeError('请用 2000–2050 年 UTC，例如 2026-06-21T17:00:00Z');
+  if (utc!==null) {
+    if (epoch!==undefined) {
+      try {
+        if (!utc.endsWith('Z')) throw RangeError();
+        app.setTime((Date.parse(utc)-epoch)/1000);
+      } catch {
+        app.dispose();
+        throw RangeError('请用 2000–2050 年 UTC，例如 2026-06-21T17:00:00Z');
+      }
+    } else {
+      app.errors.push('UTC 日期参数仅适用于太阳系天体（当前为程序化星区）');
     }
   }
   const destinations=document.querySelector<HTMLSelectElement>('#destinations');
@@ -428,6 +445,7 @@ const boot = async (): Promise<void> => {
     weatherStatus: () => app.weatherStatus(),
     setWeatherMode: (mode) => app.setWeatherMode(mode),
     ringsStatus: () => app.ringsStatus(),
+    transitionMetrics: () => app.transitionMetrics(),
     scannerStatus: () => app.scannerStatus(),
     bookmarksStatus: () => app.bookmarksStatus(),
     openBookmarks: (open) => app.openBookmarks(open),

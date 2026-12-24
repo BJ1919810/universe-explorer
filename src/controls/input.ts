@@ -52,6 +52,7 @@ export class InputManager {
         (e.target.isContentEditable || e.target.matches('input,textarea,select'))) return;
     if (e.code === 'Escape' && this.mouseMode === 'locked') {
       document.exitPointerLock();
+      e.stopImmediatePropagation();
       return;
     }
     this.keys.add(e.code);
@@ -188,21 +189,26 @@ export class InputManager {
   }
 
   /** 取本帧意图，并清除边沿脉冲与鼠标增量。 */
-  consume(dt: number): FlightIntent {
+  /** 供巡航模式过滤微小鼠标抖动，避免 1–6 px 手部轻颤误退 P 巡航。 */
+  consume(dt: number): FlightIntent & { mouseYawRad: number; mousePitchRad: number } {
     const k = this.keys;
     const safeDt = Math.max(dt, 1e-4);
-    const i: FlightIntent = {
+    const mouseYawRad = this.pendingYaw;
+    const mousePitchRad = this.pendingPitch;
+    const i: FlightIntent & { mouseYawRad: number; mousePitchRad: number } = {
       forward: (k.has('KeyW') ? 1 : 0) - (k.has('KeyS') ? 1 : 0),
       right: (k.has('KeyD') ? 1 : 0) - (k.has('KeyA') ? 1 : 0),
       up: (k.has('Space') ? 1 : 0) - (k.has('KeyC') ? 1 : 0),
       descendPressed: this.intent.descendPressed ?? false,
-      yawRate: this.pendingYaw / safeDt + ((k.has('KeyQ') || k.has('ArrowLeft') ? 1 : 0) - (k.has('KeyE') || k.has('ArrowRight') ? 1 : 0)) * 1.2,
+      yawRate: mouseYawRad / safeDt + ((k.has('KeyQ') || k.has('ArrowLeft') ? 1 : 0) - (k.has('KeyE') || k.has('ArrowRight') ? 1 : 0)) * 1.2,
       pitchRate:
-        this.pendingPitch / safeDt +
+        mousePitchRad / safeDt +
         ((k.has('ArrowUp') ? 1 : 0) - (k.has('ArrowDown') ? 1 : 0)) * 0.9,
       boost: k.has('ShiftLeft') || k.has('ShiftRight'),
       toggleMode: this.intent.toggleMode,
       jump: this.intent.jump,
+      mouseYawRad,
+      mousePitchRad,
     };
     this.pendingYaw = 0;
     this.pendingPitch = 0;

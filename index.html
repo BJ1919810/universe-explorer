@@ -10,19 +10,19 @@
         color-scheme: dark;
         --font-sans: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", "Noto Sans SC", sans-serif;
         --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-        --glass-bg: rgba(7, 13, 24, 0.62);
-        --glass-bg-strong: rgba(8, 15, 28, 0.84);
-        --glass-bg-hover: rgba(24, 46, 74, 0.78);
-        --glass-border: rgba(148, 206, 255, 0.19);
-        --glass-border-strong: rgba(148, 212, 255, 0.34);
-        --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.08);
-        --glass-shadow: 0 10px 30px rgba(2, 6, 16, 0.42);
-        --text-primary: #eef6ff;
-        --text-secondary: #b7cde4;
-        --text-muted: #a4bcd7;
-        --accent-cyan: #97e8ff;
-        --accent-sky: #8ecaff;
-        --accent-gold: #ffd485;
+        --glass-bg: rgba(10, 16, 29, 0.72);
+        --glass-bg-strong: rgba(9, 14, 26, 0.88);
+        --glass-bg-hover: rgba(34, 48, 72, 0.82);
+        --glass-border: rgba(224, 206, 164, 0.22);
+        --glass-border-strong: rgba(235, 214, 166, 0.42);
+        --glass-highlight: inset 0 1px 0 rgba(255, 248, 228, 0.10);
+        --glass-shadow: 0 10px 30px rgba(2, 6, 16, 0.46);
+        --text-primary: #f2f4f8;
+        --text-secondary: #c2cfe0;
+        --text-muted: #9eb0c8;
+        --accent-cyan: #94e6ff;
+        --accent-sky: #8fc8ff;
+        --accent-gold: #e8c987;
         --accent-emerald: #7ee8b5;
         --accent-warn: #ffb87a;
       }
@@ -43,8 +43,18 @@
       #view:focus { outline: none; }
 
       /* Keep diagnostics, dialogs and camera controls available while flying. */
-      body[data-immersive] :is(#hud, #target, #help, #reticle, #star-focus, nav, #discovery-toast,
-        #ue-scanner-overlay, #ue-onboarding-bar, #scan-pulse) { display: none !important; }
+      body[data-immersive] :is(#hud, #target, #help, #reticle, #star-focus, nav, #catalog, #banner, #discovery-toast,
+        #ue-scanner-overlay, #ue-onboarding-bar, #scan-pulse, #reentry-glow) { display: none !important; }
+      #reentry-glow {
+        position: fixed;
+        inset: 0;
+        pointer-events: none;
+        z-index: 6;
+        opacity: var(--reentry, 0);
+        background: radial-gradient(circle at 50% 50%, rgba(255, 140, 56, 0) 48%, rgba(255, 118, 38, 0.34) 84%, rgba(255, 76, 18, 0.62) 100%);
+        mix-blend-mode: screen;
+        transition: opacity 120ms linear;
+      }
       body[data-immersive]:not([data-photo-mode="true"]) #immersive-hint {
         display: block;
         position: fixed;
@@ -311,7 +321,7 @@
         left: 50%;
         transform: translateX(-50%);
         min-width: 240px;
-        max-width: min(560px, calc(100vw - 1480px));
+        max-width: min(540px, calc(100vw - 880px));
         padding: 8px 16px;
         color: var(--text-primary);
         background: var(--glass-bg);
@@ -389,14 +399,27 @@
         pointer-events: none;
       }
       #hud[data-expanded] ~ #flight-tools { left: 376px; }
-      @media (max-width: 1810px) {
+      @media (max-width: 1660px) {
         #target {
           position: relative;
           inset: auto;
           transform: none;
-          max-width: min(440px, 100%);
+          max-width: min(520px, 100%);
           text-align: right;
         }
+      }
+      @media (max-width: 1520px) {
+        nav a, nav select, #catalog-toggle, #galaxy-toggle, #codex-toggle, #photo-toggle, #ue-bookmarks-toggle, #ue-settings-toggle {
+          font-size: 12px;
+          padding: 3px 6px;
+        }
+        nav select { max-width: 12.5em; }
+        #catalog { top: 158px; max-height: calc(100vh - 230px); }
+      }
+      @media (max-width: 760px) {
+        #hud { width: calc(100vw - 28px); }
+        #flight-tools { left: 14px; top: auto; bottom: 88px; align-items: stretch; }
+        .photo-sliders { grid-template-columns: 1fr; gap: 10px; }
       }
 
       /* Onboarding and contextual controls share a variable-height stack. */
@@ -446,15 +469,33 @@
         font-family: var(--font-mono);
         font-size: 10.5px;
         font-weight: 600;
-        color: #dff4ff;
-        background: rgba(148, 206, 255, 0.14);
-        border: 1px solid rgba(148, 206, 255, 0.26);
-        box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.35);
+        color: #f6e6be;
+        background: rgba(232, 201, 135, 0.14);
+        border: 1px solid rgba(232, 201, 135, 0.34);
+        box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.38);
+      }
+      .help-key-btn {
+        pointer-events: auto;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 1px 6px 1px 2px;
+        border: 1px solid rgba(232, 201, 135, 0.24);
+        border-radius: 6px;
+        background: rgba(232, 201, 135, 0.08);
+        color: #f4e6c2;
+        font: 11.5px/1.4 var(--font-sans);
+        transition: background 140ms ease, border-color 140ms ease;
+      }
+      .help-key-btn:hover {
+        background: rgba(232, 201, 135, 0.2);
+        border-color: rgba(232, 201, 135, 0.48);
       }
       .help-sep {
         width: 1px;
         height: 12px;
-        background: rgba(148, 206, 255, 0.2);
+        background: rgba(224, 206, 164, 0.22);
       }
 
       /* Banner */
@@ -513,16 +554,63 @@
         backdrop-filter: blur(10px);
       }
       nav a, nav select, #catalog-toggle, #galaxy-toggle, #codex-toggle, #photo-toggle, #ue-bookmarks-toggle, #ue-settings-toggle {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
         font: 12.5px/20px var(--font-sans);
         font-weight: 500;
         letter-spacing: 0.02em;
-        color: #e4f2ff;
+        color: #f0f3f8;
         background: transparent;
         border: 1px solid transparent;
-        border-radius: 6px;
-        padding: 5px 10px;
+        border-radius: 7px;
+        padding: 4px 8px;
         text-decoration: none;
         transition: background 140ms ease, border-color 140ms ease, color 140ms ease, transform 120ms ease;
+      }
+      .ue-nav-kbd {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 17px;
+        height: 17px;
+        padding: 0 4px;
+        border-radius: 4px;
+        font-family: var(--font-mono);
+        font-size: 10px;
+        font-weight: 700;
+        line-height: 1;
+        color: #f6e6be;
+        background: rgba(232, 201, 135, 0.16);
+        border: 1px solid rgba(232, 201, 135, 0.36);
+        box-shadow: inset 0 -1px 0 rgba(0, 0, 0, 0.35);
+      }
+      .codex-card-thumb {
+        width: 100%;
+        aspect-ratio: 16 / 9;
+        object-fit: cover;
+        border-radius: 8px;
+        border: 1px solid rgba(224, 206, 164, 0.22);
+        margin-bottom: 6px;
+        background: rgba(8, 12, 22, 0.65);
+      }
+      .catalog-badge {
+        display: inline-flex;
+        align-items: center;
+        padding: 0 5px;
+        margin-left: 5px;
+        border-radius: 999px;
+        font-size: 10px;
+        line-height: 1.5;
+        font-weight: 600;
+        color: #f4e2b4;
+        background: rgba(232, 201, 135, 0.16);
+        border: 1px solid rgba(232, 201, 135, 0.32);
+      }
+      .catalog-badge.visited {
+        color: #b7f5d8;
+        background: rgba(126, 232, 181, 0.14);
+        border-color: rgba(126, 232, 181, 0.30);
       }
       nav select option, nav select optgroup { background: #0c1b37; color: var(--text-primary); }
       nav select {
@@ -769,6 +857,12 @@
         font-size: 11px;
         color: var(--text-muted);
       }
+      .codex-card-actions {
+        margin-top: 9px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+      }
       .codex-goto {
         margin-top: 9px;
         align-self: flex-start;
@@ -780,13 +874,21 @@
         padding: 4px 9px;
         font: 11.5px var(--font-sans);
       }
+      .codex-card-actions .codex-goto {
+        margin-top: 0;
+      }
+      .codex-goto.codex-goto-secondary {
+        border-color: rgba(148, 206, 255, 0.28);
+        background: rgba(20, 38, 62, 0.52);
+        color: #cfe4fa;
+      }
       .codex-goto:hover {
         background: rgba(38, 88, 108, 0.8);
         color: #ffffff;
       }
 
       /* Photo Mode Overlay & Controls */
-      body[data-photo-mode="true"] :is(#hud, #target, #help, #reticle, #star-focus, nav, #catalog, #discovery-toast, #banner, #ue-scanner-overlay, #ue-onboarding-bar) {
+      body[data-photo-mode="true"] :is(#hud, #target, #help, #reticle, #star-focus, nav, #catalog, #discovery-toast, #banner, #ue-scanner-overlay, #ue-onboarding-bar, #reentry-glow) {
         display: none !important;
       }
       #photo-grid {
@@ -1040,7 +1142,39 @@
       #galaxy header, #cluster-atlas header { top: 18px; }
       #galaxy header b, #cluster-atlas header b { color: #f4fbff; font-size: 18px; margin-right: 11px; }
       #galaxy footer, #cluster-atlas footer { bottom: 16px; font-size: 12px; }
-      #galaxy aside, #cluster-atlas aside {
+      #galaxy aside {
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+        min-height: 0;
+        padding: 0;
+        background: linear-gradient(180deg, #0d1829, #08101c);
+        border-left: 1px solid rgba(148, 206, 255, 0.16);
+      }
+      .atlas-aside-scroll {
+        flex: 1 1 auto;
+        min-height: 0;
+        overflow-y: auto;
+        padding: 18px 18px 12px;
+        scrollbar-width: thin;
+        scrollbar-color: rgba(148, 206, 255, 0.25) transparent;
+      }
+      .atlas-aside-footer {
+        flex: none;
+        padding: 10px 18px 14px;
+        background: linear-gradient(180deg, rgba(8, 16, 28, 0.94), #08101c);
+        border-top: 1px solid rgba(148, 206, 255, 0.16);
+      }
+      #galaxy .atlas-aside-footer #atlas-select {
+        margin-top: 0;
+      }
+      .atlas-foot-hint {
+        margin: 8px 0 0 !important;
+        font-size: 11.5px !important;
+        line-height: 1.45 !important;
+        color: #8ea9c4 !important;
+      }
+      #cluster-atlas aside {
         overflow: auto;
         min-height: 0;
         padding: 24px 20px;
@@ -1089,7 +1223,7 @@
         overflow-wrap: anywhere;
       }
       #galaxy #atlas-select, #cluster-atlas #cluster-select {
-        margin-top: 22px;
+        margin-top: 14px;
         width: 100%;
         background: linear-gradient(135deg, #7be8e0, #9bf3da);
         color: #062126;
@@ -1097,6 +1231,188 @@
         font-weight: 650;
         padding: 12px;
         box-shadow: 0 8px 22px rgba(123, 232, 224, 0.25);
+      }
+      #atlas-highlight {
+        margin: 10px 0 8px;
+        padding: 6px 10px;
+        border-radius: 8px;
+        font-size: 12px;
+        line-height: 1.45;
+        color: #cbeeff;
+        background: rgba(68, 152, 198, 0.14);
+        border: 1px solid rgba(118, 206, 236, 0.28);
+      }
+      #atlas-bodies {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        max-height: 165px;
+        overflow-y: auto;
+        scrollbar-width: thin;
+        scrollbar-color: rgba(148, 206, 255, 0.28) transparent;
+      }
+      .atlas-body-btn {
+        width: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        padding: 6px 9px !important;
+        text-align: left;
+        font-size: 12px !important;
+        background: rgba(16, 28, 46, 0.72) !important;
+        border: 1px solid rgba(128, 178, 224, 0.2) !important;
+      }
+      .atlas-body-btn.is-moon {
+        padding-left: 20px !important;
+      }
+      .atlas-body-btn.is-selected {
+        background: rgba(58, 148, 176, 0.28) !important;
+        border-color: rgba(123, 232, 224, 0.65) !important;
+        color: #ffffff !important;
+      }
+      .atlas-body-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .atlas-body-tags {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        flex: none;
+      }
+      .atlas-tag {
+        font-style: normal;
+        font-size: 10px;
+        line-height: 1.4;
+        padding: 0 5px;
+        border-radius: 999px;
+      }
+      .atlas-tag.ring {
+        color: #ffe3a6;
+        background: rgba(235, 192, 102, 0.16);
+        border: 1px solid rgba(235, 192, 102, 0.34);
+      }
+      .atlas-tag.land {
+        color: #a8f2d4;
+        background: rgba(116, 224, 174, 0.14);
+        border: 1px solid rgba(116, 224, 174, 0.3);
+      }
+      #atlas-status {
+        margin: 8px 0 0;
+        min-height: 0;
+        font-size: 12px;
+        color: #ffb88c;
+      }
+      #atlas-status:empty { display: none; }
+      #atlas-scenic {
+        margin-top: 14px;
+        padding-top: 12px;
+        border-top: 1px solid rgba(148, 206, 255, 0.14);
+      }
+      .atlas-scenic-modes {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 6px;
+        margin-top: 8px;
+      }
+      .atlas-scenic-modes button {
+        padding: 6px 4px !important;
+        font-size: 12px !important;
+        text-align: center;
+      }
+      .atlas-scenic-modes button.is-active {
+        background: rgba(58, 148, 176, 0.32) !important;
+        border-color: rgba(123, 232, 224, 0.72) !important;
+        color: #ffffff !important;
+      }
+      #atlas-scenic-status {
+        margin-top: 6px;
+        font-size: 11.5px;
+        line-height: 1.45;
+        color: #98b6d0;
+      }
+      #atlas-scenic-status:empty { display: none; }
+      #atlas-scenic-results {
+        margin-top: 6px;
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+        max-height: 150px;
+        overflow-y: auto;
+        scrollbar-width: thin;
+        scrollbar-color: rgba(148, 206, 255, 0.28) transparent;
+      }
+      @media (max-height: 820px) {
+        .atlas-aside-scroll { padding: 14px 16px 8px; }
+        .atlas-aside-footer { padding: 8px 16px 12px; }
+        #galaxy h3 { margin: 12px 0 8px; }
+        #galaxy hr { margin: 12px 0; }
+        #atlas-scenic-results { max-height: 116px; }
+        #atlas-bodies { max-height: 116px; }
+      }
+      #atlas-scenic-results[hidden] { display: none; }
+      .atlas-scenic-btn {
+        width: 100%;
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        padding: 7px 9px !important;
+        text-align: left;
+        background: rgba(14, 28, 46, 0.78) !important;
+        border: 1px solid rgba(128, 178, 224, 0.22) !important;
+      }
+      .atlas-scenic-btn.is-selected {
+        background: rgba(58, 148, 176, 0.28) !important;
+        border-color: rgba(123, 232, 224, 0.68) !important;
+      }
+      .atlas-scenic-top {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 12px;
+        color: #eef7ff;
+      }
+      .atlas-scenic-dist {
+        flex: none;
+        font-family: var(--font-mono);
+        font-size: 11px;
+        color: #9ed9f5;
+      }
+      .atlas-scenic-meta {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        font-size: 11px;
+        color: #9eb6cc;
+      }
+      .atlas-scenic-pill {
+        flex: none;
+        font-style: normal;
+        font-size: 10px;
+        line-height: 1.35;
+        padding: 0 5px;
+        border-radius: 999px;
+      }
+      .atlas-scenic-pill.is-recommended {
+        color: #a8f2d4;
+        background: rgba(116, 224, 174, 0.14);
+        border: 1px solid rgba(116, 224, 174, 0.32);
+      }
+      .atlas-scenic-pill.is-high-elev,
+      .atlas-scenic-pill.is-low-elev,
+      .atlas-scenic-pill.is-local {
+        color: #ffe3a6;
+        background: rgba(235, 192, 102, 0.14);
+        border: 1px solid rgba(235, 192, 102, 0.32);
+      }
+      .atlas-scenic-pill.is-other-side {
+        color: #b4c3d4;
+        background: rgba(140, 160, 180, 0.14);
+        border: 1px solid rgba(140, 160, 180, 0.28);
       }
       #galaxy #atlas-select:hover, #cluster-atlas #cluster-select:hover:not(:disabled) {
         background: linear-gradient(135deg, #9cf5ee, #b8fceb);
@@ -1119,8 +1435,9 @@
     <div id="reticle" aria-hidden="true"></div>
     <div id="star-focus" hidden></div>
     <section id="hud" aria-label="探索仪表">booting…</section>
+    <div id="reentry-glow" aria-hidden="true"></div>
     <div id="flight-footer">
-      <div id="help" aria-label="操作提示">单击画面锁定鼠标 · Esc 释放 · H 平视 · WASD 飞行 · C 下降/下潜 · Space 上升 · I 面板</div>
+      <div id="help" aria-label="操作提示">单击画面锁定鼠标 · Esc 释放 · H 平视 · WASD 飞行 · C 下降/下潜 · Space 上升 · G 对准 · P 巡航 · I 仪表 · , 全部键位</div>
     </div>
     <dialog id="galaxy" aria-label="银河导航">
       <div class="galaxy-view">
@@ -1129,30 +1446,46 @@
         <footer>单击选星　拖动平移　滚轮缩放　<span style="color:#6ae6cb">● 你的位置</span></footer>
       </div>
       <aside>
-        <div class="atlas-row"><small>GALACTIC ATLAS</small><button id="atlas-close">关闭　K</button></div>
-        <h3>探索区域</h3>
-        <button id="atlas-cluster" style="width:100%;margin-bottom:10px">星系团星图 ↗</button>
-        <div class="atlas-row" style="margin-bottom:10px">
-          <button id="atlas-group">星系群</button>
-          <select id="atlas-disk" aria-label="浏览星系"></select>
+        <div class="atlas-aside-scroll">
+          <div class="atlas-row"><small>GALACTIC ATLAS</small><button id="atlas-close">关闭　K</button></div>
+          <h3>探索区域</h3>
+          <button id="atlas-cluster" style="width:100%;margin-bottom:10px">星系团星图 ↗</button>
+          <div class="atlas-row" style="margin-bottom:10px">
+            <button id="atlas-group">星系群</button>
+            <select id="atlas-disk" aria-label="浏览星系"></select>
+          </div>
+          <div class="atlas-picks">
+            <button id="atlas-core">银心</button><button id="atlas-arm">旋臂</button>
+            <button id="atlas-rim">外盘</button><button id="atlas-high">高纬</button>
+          </div>
+          <div class="atlas-row"><button id="atlas-out" aria-label="缩小">−</button>
+            <button id="atlas-reset">全貌</button><button id="atlas-here">附近</button>
+            <button id="atlas-in" aria-label="放大">＋</button></div>
+          <div class="atlas-row" style="margin-top:12px">
+            <input id="atlas-address" aria-label="星区坐标" placeholder="x, y, z" maxlength="40" autocomplete="off"/>
+            <button id="atlas-lookup">定位</button>
+          </div>
+          <div id="atlas-scenic">
+            <small>附近观景搜索</small>
+            <div class="atlas-scenic-modes">
+              <button type="button" id="atlas-find-rings" data-scenic="ringed-horizon">冰面看环</button>
+              <button type="button" id="atlas-find-moons" data-scenic="double-moon">多卫星</button>
+              <button type="button" id="atlas-find-alien" data-scenic="alien-worlds">异星地貌</button>
+            </div>
+            <div id="atlas-scenic-status" role="status"></div>
+            <div id="atlas-scenic-results" role="listbox" aria-label="附近观景候选" hidden></div>
+          </div>
+          <hr/>
+          <small>选中恒星</small><h3 id="atlas-star"></h3>
+          <div id="atlas-detail"></div>
+          <div id="atlas-highlight"></div>
+          <div id="atlas-bodies" role="listbox" aria-label="系统天体列表"></div>
         </div>
-        <div class="atlas-picks">
-          <button id="atlas-core">银心</button><button id="atlas-arm">旋臂</button>
-          <button id="atlas-rim">外盘</button><button id="atlas-high">高纬</button>
+        <div class="atlas-aside-footer">
+          <p id="atlas-status" role="status"></p>
+          <button id="atlas-select">设置航向　↵</button>
+          <p class="atlas-foot-hint">设定后按 P 巡航 · M 天体目录 · B 母星 · F 起飞</p>
         </div>
-        <div class="atlas-row"><button id="atlas-out" aria-label="缩小">−</button>
-          <button id="atlas-reset">全貌</button><button id="atlas-here">附近</button>
-          <button id="atlas-in" aria-label="放大">＋</button></div>
-        <div class="atlas-row" style="margin-top:12px">
-          <input id="atlas-address" aria-label="星区坐标" placeholder="x, y, z" maxlength="40" autocomplete="off"/>
-          <button id="atlas-lookup">定位</button>
-        </div>
-        <hr/>
-        <small>选中恒星</small><h3 id="atlas-star"></h3>
-        <div id="atlas-detail"></div>
-        <button id="atlas-select">设置航向　↵</button>
-        <p>设定后按 P 巡航，按 M 查看天体目录。B 选择母星。步行时先按 F 起飞。</p>
-        <p>合成星系群 · 全景显示抽样恒星，放大后可查看局部星群。浏览时飞行暂停。</p>
       </aside>
     </dialog>
     <dialog id="cluster-atlas" aria-label="星系团导航">
@@ -1170,20 +1503,20 @@
         <p id="cluster-status" role="status"></p>
         <small>选中恒星</small><h3 id="cluster-star"></h3>
         <div id="cluster-detail"></div>
-        <button id="cluster-select">设置航向</button>
+        <button id="cluster-select">设置航向　↵</button>
         <p>设定后按 P 巡航。合成星系及恒星由当前种子确定性生成；浏览星图不会移动飞船。</p>
       </aside>
     </dialog>
     <div id="flight-tools">
       <nav aria-label="探索">
-        <button hidden type="button" id="codex-toggle">U 图鉴 0/189</button>
-        <button hidden type="button" id="photo-toggle">O 拍照</button>
-        <button hidden type="button" id="galaxy-toggle">K 深空星图</button>
-        <button hidden type="button" id="catalog-toggle" aria-controls="catalog" aria-expanded="false">M 天体目录</button>
+        <button hidden type="button" id="codex-toggle"><kbd class="ue-nav-kbd">U</kbd><span>图鉴 0/189</span></button>
+        <button hidden type="button" id="photo-toggle"><kbd class="ue-nav-kbd">O</kbd><span>拍照</span></button>
+        <button hidden type="button" id="galaxy-toggle"><kbd class="ue-nav-kbd">K</kbd><span>星图</span></button>
+        <button hidden type="button" id="catalog-toggle" aria-controls="catalog" aria-expanded="false"><kbd class="ue-nav-kbd">M</kbd><span>目录</span></button>
         <select id="destinations" aria-label="宇宙导航与快速定位"><option value="">宇宙导航（跳转）</option></select>
       </nav>
       <div id="target">TARGET</div>
-      <div id="banner"></div>
+      <div id="banner" role="status" aria-live="polite"></div>
       <div id="discovery-toast" aria-live="polite"></div>
     </div>
     <div id="scan-pulse" aria-hidden="true"></div>
@@ -1228,6 +1561,7 @@
           <button type="button" id="photo-freeze" aria-pressed="true">时间已冻结</button>
           <button type="button" id="photo-grid-btn" aria-pressed="false">九宫格 · 关</button>
           <button type="button" id="photo-hide-btn">隐藏面板 H</button>
+          <button type="button" id="photo-bookmark-btn">存为手账</button>
           <button type="button" id="photo-capture-btn">导出高清 PNG</button>
           <button type="button" id="photo-exit-btn">退出 O</button>
         </div>

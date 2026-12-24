@@ -13,14 +13,16 @@ import {
   Group,
   InstancedMesh,
   Matrix4,
+  MeshStandardNodeMaterial,
   Quaternion,
   Vector3,
   type Material,
   type SkinnedMesh,
 } from 'three/webgpu';
 import { distance, normalize, type Vec3 } from '../../../core/vec3.ts';
-import { type BodyShape, surfacePoint } from '../../../planet/shape.ts';
+import { type BodyShape, surfaceCoordinates, surfacePoint } from '../../../planet/shape.ts';
 import { AssetStore, type AssetHandle, type AssetStoreStats } from '../assetStore.ts';
+import { convertMaterialSlot } from '../nodeMaterial.ts';
 import { visitWorldGridCells, worldCellDir, worldCellHash } from '../worldGrid.ts';
 import { SUMMER_BY_KEY, summerKey } from './summerCatalog.ts';
 import {
@@ -65,6 +67,7 @@ interface StaticFlowerLayer {
   readonly key: string;
   readonly handle: AssetHandle<LoadedSkinnedGlb>;
   readonly meshes: InstancedMesh[];
+  readonly ownedMaterials: MeshStandardNodeMaterial[];
 }
 
 interface BakedFlowerBatch {
@@ -111,6 +114,8 @@ export interface SummerMeadowDiagnostics {
   readonly visible: boolean;
   readonly heroSkinnedCount: number;
   readonly midStaticCount: number;
+  readonly plannedStaticCount: number;
+  readonly mountedStaticInstances: number;
   readonly loadedSkinnedAssets: readonly string[];
   readonly loadedStaticAssets: readonly string[];
   readonly skinnedStore: AssetStoreStats;
@@ -137,12 +142,17 @@ const MEADOW_SPECIES: readonly string[] = [
   'barley', 'pink-grass', 'cotton', 'camellia', 'wallflower',
 ];
 
+export interface SummerMeadowOptions {
+  readonly onMaterial?: (material: MeshStandardNodeMaterial) => void;
+}
+
 export class SummerMeadowLayer {
   readonly root = new Group();
   private readonly skinnedStore: AssetStore<LoadedSkinnedGlb>;
   private readonly staticStore: AssetStore<LoadedSkinnedGlb>;
   private readonly skinnedLoader = new SkinnedGlbLoader();
   private readonly staticLoader = new SkinnedGlbLoader();
+  private readonly onMaterial?: (material: MeshStandardNodeMaterial) => void;
   private readonly skinnedHandles = new Map<string, AssetHandle<LoadedSkinnedGlb>>();
   private readonly staticLayers = new Map<string, StaticFlowerLayer>();
   private readonly loadingSkinned = new Set<string>();
@@ -155,6 +165,7 @@ export class SummerMeadowLayer {
   private anchorDir: Vec3 | null = null;
   private anchorPos: Vec3 | null = null;
   private anchorGroundKey: string | null | undefined = undefined;
+  private anchorDensityScale: number | undefined = undefined;
   private generation = 0;
   private disposed = false;
   private readonly loadErrors: string[] = [];
@@ -167,7 +178,11 @@ export class SummerMeadowLayer {
   private readonly tmpNorm = new Vector3();
   private readonly tmpYaw = new Quaternion();
 
-  constructor(private readonly scene: { add(o: Group): void; remove(o: Group): void }) {
+  constructor(
+    private readonly scene: { add(o: Group): void; remove(o: Group): void },
+    options: SummerMeadowOptions = {},
+  ) {
+    this.onMaterial = options.onMaterial;
     this.root.name = 'wild03-summer-meadow';
     this.root.visible = false;
     this.scene.add(this.root);
@@ -180,7 +195,7 @@ export class SummerMeadowLayer {
       },
       dispose: (_key, resource) => resource.dispose(),
       measure: (resource) => resource.gpuBytes,
-      maxIdle: 0,
+      maxIdle: 24,
     });
 
     this.staticStore = new AssetStore<LoadedSkinnedGlb>({
@@ -191,7 +206,7 @@ export class SummerMeadowLayer {
       },
       dispose: (_key, resource) => resource.dispose(),
       measure: (resource) => resource.gpuBytes,
-      maxIdle: 0,
+      maxIdle: 24,
     });
   }
 
@@ -210,18 +225,22 @@ export class SummerMeadowLayer {
     }
 
     const stepDt = Math.max(0, Math.min(dt, 0.1));
-    const camDir = normalize(cameraPos);
+    const camDir = surfaceCoordinates(ground.shape, cameraPos).dir;
     const camSurface = surfacePoint(ground.shape, camDir, ground.heightAt(camDir));
+    const densityScale = ground.densityScale ?? 1;
+    const densityChanged = this.anchorDensityScale !== undefined && Math.abs(densityScale - this.anchorDensityScale) > 0.05;
     const groundRefined = ground.groundKey !== undefined && ground.groundKey !== this.anchorGroundKey;
     const distFromAnchor = this.anchorPos === null ? Infinity : distance(camSurface, this.anchorPos);
     const needRebuild =
       this.anchorDir === null ||
       this.anchorPos === null ||
+      densityChanged ||
       (speed <= FAST_PAUSE_SPEED && (groundRefined || distFromAnchor > RECENTER_DIST));
 
     if (needRebuild) {
       this.anchorPos = camSurface;
       this.anchorGroundKey = ground.groundKey;
+      this.anchorDensityScale = densityScale;
       this.rebuildPlacements(camDir, camSurface, ground);
     }
 
@@ -244,13 +263,12 @@ export class SummerMeadowLayer {
 
   private rebuildPlacements(centerDir: Vec3, origin: Vec3, ground: SummerMeadowGround): void {
     this.anchorDir = centerDir;
-    const next: FlowerPlacement[] = [];
+    const candidates: Array<{ dist: number; item: FlowerPlacement }> = [];
     const densityScale = ground.densityScale ?? 1;
     const maxTotal = Math.max(40, Math.min(STATIC_MAX + HERO_MAX, Math.round((STATIC_MAX + HERO_MAX) * densityScale)));
 
-    // 世界固定 Cube-Sphere 格点：每朵夏野花坐标由 (face, ix, iy) 永久固定，绝不随玩家移动
+    // 世界固定 Cube-Sphere 格点：每朵夏野花坐标由 (face, ix, iy) 永久固定，按距离排序后截取预算避免北/东侧截断。
     visitWorldGridCells(ground.shape, centerDir, STREAM_RADIUS, CELL_STEP, ({ face, ix, iy, step }) => {
-      if (next.length >= maxTotal) return false;
       if (worldCellHash(face, ix, iy, 29) > 0.56) return;
       const jx = 0.08 + worldCellHash(face, ix, iy, 13) * 0.84;
       const jy = 0.08 + worldCellHash(face, ix, iy, 19) * 0.84;
@@ -270,7 +288,8 @@ export class SummerMeadowLayer {
       }
 
       const worldPos = surfacePoint(ground.shape, dir, h);
-      if (distance(worldPos, origin) > STREAM_RADIUS) return;
+      const dist = distance(worldPos, origin);
+      if (dist > STREAM_RADIUS) return;
       if (
         ground.exclusionCenter !== undefined &&
         ground.exclusionRadius !== undefined &&
@@ -281,18 +300,22 @@ export class SummerMeadowLayer {
 
       const pool = isWetland ? WETLAND_SPECIES : MEADOW_SPECIES;
       const id = pool[Math.floor(worldCellHash(face, ix, iy, 43) * pool.length)]!;
-      next.push({
-        uid: `${face}:${ix}:${iy}`,
-        id,
-        worldPos,
-        normal: dir,
-        yaw: worldCellHash(face, ix, iy, 47) * Math.PI * 2,
-        scale: 0.78 + worldCellHash(face, ix, iy, 53) * 0.45,
-        phase: worldCellHash(face, ix, iy, 59),
+      candidates.push({
+        dist,
+        item: {
+          uid: `${face}:${ix}:${iy}`,
+          id,
+          worldPos,
+          normal: dir,
+          yaw: worldCellHash(face, ix, iy, 47) * Math.PI * 2,
+          scale: 0.78 + worldCellHash(face, ix, iy, 53) * 0.45,
+          phase: worldCellHash(face, ix, iy, 59),
+        },
       });
     });
 
-    this.placements = next;
+    candidates.sort((a, b) => a.dist - b.dist);
+    this.placements = candidates.slice(0, maxTotal).map((c) => c.item);
     for (const hero of this.heroFlowers.values()) hero.instance.dispose();
     this.heroFlowers.clear();
 
@@ -415,7 +438,12 @@ export class SummerMeadowLayer {
           handle.release();
           return;
         }
-        this.skinnedHandles.set(key, handle);
+        try {
+          this.skinnedHandles.set(key, handle);
+        } catch (error) {
+          handle.release();
+          if (this.loadErrors.length < 16) this.loadErrors.push(`skinned:${key}: ${String(error)}`);
+        }
       },
       (error: unknown) => {
         this.loadingSkinned.delete(key);
@@ -435,23 +463,48 @@ export class SummerMeadowLayer {
           handle.release();
           return;
         }
-        const meshes = bakeStaticFlowerBatches(handle.resource).map((batch) => {
-          const mesh = new InstancedMesh(batch.geometry, batch.material, STATIC_MAX);
-          mesh.count = 0;
-          mesh.visible = false;
-          mesh.frustumCulled = true;
-          this.root.add(mesh);
-          return mesh;
-        });
-        if (meshes.length === 0) {
+        const createdMeshes: InstancedMesh[] = [];
+        const createdGeometries: BufferGeometry[] = [];
+        const ownedMaterials: MeshStandardNodeMaterial[] = [];
+        try {
+          const batches = bakeStaticFlowerBatches(handle.resource);
+          if (batches.length === 0) {
+            throw new Error('static summer GLB contains no renderable mesh: ' + key);
+          }
+          const hookedMaterials = new Set<MeshStandardNodeMaterial>();
+          for (const batch of batches) {
+            createdGeometries.push(batch.geometry);
+            const converted = convertMaterialSlot(batch.material);
+            ownedMaterials.push(...converted.owned);
+            const matList = Array.isArray(converted.material) ? converted.material : [converted.material];
+            for (const m of matList) {
+              if (!hookedMaterials.has(m)) {
+                hookedMaterials.add(m);
+                this.onMaterial?.(m);
+              }
+            }
+            const mesh = new InstancedMesh(batch.geometry, converted.material, STATIC_MAX);
+            mesh.count = 0;
+            mesh.visible = false;
+            mesh.frustumCulled = true;
+            this.root.add(mesh);
+            createdMeshes.push(mesh);
+          }
+          const layer: StaticFlowerLayer = { key, handle, meshes: createdMeshes, ownedMaterials };
+          this.staticLayers.set(key, layer);
+          if (this.anchorPos !== null) {
+            const items = this.staticGrouped.get(key) ?? [];
+            if (items.length > 0) this.uploadStaticLayer(layer, items, this.anchorPos);
+          }
+        } catch (error) {
+          for (const m of createdMeshes) {
+            m.removeFromParent();
+            m.dispose();
+          }
+          for (const g of createdGeometries) g.dispose();
+          for (const mat of ownedMaterials) mat.dispose();
           handle.release();
-          throw new Error('static summer GLB contains no renderable mesh: ' + key);
-        }
-        const layer: StaticFlowerLayer = { key, handle, meshes };
-        this.staticLayers.set(key, layer);
-        if (this.anchorPos !== null) {
-          const items = this.staticGrouped.get(key) ?? [];
-          if (items.length > 0) this.uploadStaticLayer(layer, items, this.anchorPos);
+          if (this.loadErrors.length < 16) this.loadErrors.push(`static:${key}: ${String(error)}`);
         }
       },
       (error: unknown) => {
@@ -469,6 +522,7 @@ export class SummerMeadowLayer {
     this.skinnedHandles.clear();
     for (const layer of this.staticLayers.values()) {
       for (const m of layer.meshes) { m.removeFromParent(); m.geometry.dispose(); m.dispose(); }
+      for (const mat of layer.ownedMaterials) mat.dispose();
       layer.handle.release();
     }
     this.staticLayers.clear();
@@ -481,6 +535,7 @@ export class SummerMeadowLayer {
     this.anchorDir = null;
     this.anchorPos = null;
     this.anchorGroundKey = undefined;
+    this.anchorDensityScale = undefined;
     this.root.visible = false;
   }
 
@@ -503,10 +558,18 @@ export class SummerMeadowLayer {
   }
 
   diagnostics(): SummerMeadowDiagnostics {
+    const plannedStaticCount = Math.max(0, this.placements.length - this.heroFlowers.size);
+    let mountedStaticInstances = 0;
+    for (const layer of this.staticLayers.values()) {
+      const first = layer.meshes[0];
+      if (first && first.visible) mountedStaticInstances += first.count;
+    }
     return {
       visible: this.root.visible,
       heroSkinnedCount: this.heroFlowers.size,
-      midStaticCount: Math.max(0, this.placements.length - this.heroFlowers.size),
+      midStaticCount: plannedStaticCount,
+      plannedStaticCount,
+      mountedStaticInstances,
       loadedSkinnedAssets: [...this.skinnedHandles.keys()].sort(),
       loadedStaticAssets: [...this.staticLayers.keys()].sort(),
       skinnedStore: this.skinnedStore.stats(),

@@ -106,36 +106,55 @@ const KEYBINDING_GROUPS: readonly {
   readonly items: readonly { readonly key: string; readonly desc: string }[];
 }[] = [
   {
-    group: '飞行与地表机动',
+    group: '飞行与地表操控',
     items: [
-      { key: 'WASD', desc: '前/后/左/右移动' },
-      { key: 'Space / C', desc: '上升 / 下降（水中上浮/下潜）' },
+      { key: '左键', desc: '单击锁定视角 / 拖动转向' },
+      { key: 'WASD', desc: '前 / 后 / 左 / 右移动' },
+      { key: 'Space', desc: '上升 / 步行跳跃 / 水中上浮' },
+      { key: 'C', desc: '下降 / 蹲低 / 按住下潜 / 取消上浮' },
       { key: 'Shift', desc: '涡轮加速 / 疾跑' },
+      { key: 'Q/E · ↑↓←→', desc: '键盘转向与俯仰' },
       { key: '滚轮', desc: '平滑调节飞行巡航速度' },
-      { key: 'F', desc: '步行 / 飞行模式切换' },
-      { key: 'H', desc: '恢复地平线水平视角' },
+      { key: 'F', desc: '步行或水中起飞（贴地自动着陆）' },
+      { key: 'H', desc: '恢复水平视角（拍照模式隐藏工具栏）' },
+      { key: 'Esc', desc: '释放鼠标 / 关闭当前面板' },
     ],
   },
   {
     group: '宇宙导航与星图',
     items: [
-      { key: 'K', desc: '银河与星系团全景星图' },
-      { key: 'M', desc: '当前恒星系天体目录' },
-      { key: 'V / X', desc: '轮换目标 / 锁定视线天体' },
-      { key: 'G / P', desc: '对准目标 / 开启自动巡航' },
-      { key: 'Z / B', desc: '星际曲速飞行 / 选中母星' },
-      { key: 'J', desc: '星际望远镜倍率 (1×/4×/10×)' },
+      { key: 'K', desc: '银河与星系团星图（= / - 或滚轮缩放）' },
+      { key: 'M', desc: '天体目录（0 切星系 / 1–9 选星）' },
+      { key: '右键 / L', desc: '按住检视准星天体' },
+      { key: 'X', desc: '选定准星所指天体' },
+      { key: 'V', desc: '轮换当前星系目标' },
+      { key: 'G', desc: '相机对准导航目标' },
+      { key: 'P', desc: '开启或中断自动巡航' },
+      { key: 'Z', desc: '距地 >100 km 开启星际飞行' },
+      { key: 'B', desc: '选中出生母星' },
+      { key: 'J', desc: '望远镜倍率（1× / 4× / 10×）' },
     ],
   },
   {
-    group: '博物扫描与摄影工具',
+    group: '博物探索与摄影',
     items: [
-      { key: 'Y / U', desc: '生态脉冲扫描 / 万物有灵图鉴' },
-      { key: 'F2', desc: '净屏或恢复界面，继续自由移动' },
+      { key: 'Y', desc: '触发 3D 生态扫描脉冲' },
+      { key: 'U', desc: '万物有灵图鉴' },
       { key: 'O', desc: '进入或退出拍照模式' },
-      { key: '. / ,', desc: '探索者手账 / 画面与操控设置' },
-      { key: 'T / N', desc: '切换时间流速 / 音景静音' },
-      { key: 'I / 1·2·3', desc: 'HUD 显隐 / 地形着色调试' },
+      { key: 'Enter', desc: '拍照导出 PNG / 星图确认航向' },
+      { key: '.', desc: '探索者手账' },
+      { key: ',', desc: '画面与键位设置' },
+      { key: 'F2', desc: '净屏或恢复全部界面' },
+    ],
+  },
+  {
+    group: '时间、音频与诊断',
+    items: [
+      { key: 'T', desc: '循环切换时间流速（0×–3600×）' },
+      { key: 'N', desc: '音景静音 / 恢复（与设置同步）' },
+      { key: 'I', desc: '左上角探索仪表显隐' },
+      { key: 'R', desc: '重载或取消区域地形加载' },
+      { key: '1 / 2 / 3', desc: '地形着色调试（真实 / LOD / 法线）' },
     ],
   },
 ];
@@ -437,8 +456,8 @@ const SETTINGS_CSS = `
 }
 .ue-set-keys-cols {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 24px;
 }
 .ue-set-key-group h4 {
   margin: 0 0 8px;
@@ -587,7 +606,13 @@ export class SettingsModal {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.id = 'ue-settings-toggle';
-    btn.textContent = ', 设置';
+    const kbd = document.createElement('kbd');
+    kbd.className = 'ue-nav-kbd';
+    kbd.textContent = ',';
+    const label = document.createElement('span');
+    label.textContent = '设置';
+    btn.append(kbd, label);
+    btn.setAttribute('aria-label', '画面与键位设置（快捷键 ,）');
     btn.addEventListener('click', this.onToggleClick);
     container.append(btn);
     this.toggleBtn = btn;
@@ -606,6 +631,12 @@ export class SettingsModal {
     } else {
       this.dialog.setAttribute('open', '');
     }
+  }
+
+  openToKeybindings(): void {
+    this.open();
+    const card = this.dialog?.querySelector('#ue-set-keys-card');
+    card?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
   }
 
   close(): void {
@@ -826,11 +857,11 @@ export class SettingsModal {
 
     visualCard.append(
       this.makeSegmentRow<QualityTier>(
-        '画质档位',
+        '画质档位（分辨率与地形细节）',
         [
-          { value: 'low', label: '低（流畅优先）' },
-          { value: 'medium', label: '中（推荐 60 FPS）' },
-          { value: 'high', label: '高（精细光影）' },
+          { value: 'low', label: '低（0.75× · 简远景）' },
+          { value: 'medium', label: '中（推荐 · 均衡）' },
+          { value: 'high', label: '高（原生 DPR · 精细节）' },
         ],
         this.qualityButtons,
         (val) => this.setQuality(val),
@@ -872,6 +903,7 @@ export class SettingsModal {
     const sensSlider = document.createElement('input');
     sensSlider.type = 'range';
     sensSlider.className = 'ue-set-range';
+    sensSlider.setAttribute('aria-label', '鼠标视角灵敏度');
     sensSlider.min = String(MIN_MOUSE_SENSITIVITY);
     sensSlider.max = String(MAX_MOUSE_SENSITIVITY);
     sensSlider.step = '0.05';
@@ -904,6 +936,7 @@ export class SettingsModal {
     const volSlider = document.createElement('input');
     volSlider.type = 'range';
     volSlider.className = 'ue-set-range';
+    volSlider.setAttribute('aria-label', '宇宙音景主音量');
     volSlider.min = String(MIN_MASTER_VOLUME);
     volSlider.max = String(MAX_MASTER_VOLUME);
     volSlider.step = '0.02';
@@ -949,6 +982,7 @@ export class SettingsModal {
 
     // Card 4: 完整键位速查表
     const keysCard = document.createElement('section');
+    keysCard.id = 'ue-set-keys-card';
     keysCard.className = 'ue-set-card ue-set-card-full';
     const keysH3 = document.createElement('h3');
     keysH3.textContent = '探索键位速查表';
@@ -1026,9 +1060,9 @@ export class SettingsModal {
     const steps = document.createElement('div');
     steps.className = 'ue-onboard-steps';
     const items: readonly [string, string][] = [
-      ['1. 自由探索', '单击锁定视角 · WASD/Space/C 飞行 · F 步行着陆'],
-      ['2. 星际远航', 'K 星图 / M 目录选星 · P 自动巡航直达'],
-      ['3. 博物摄影', 'Y 扫描生态 · U 万物图鉴 · O 定格拍照'],
+      ['1. 自由探索', '单击锁定视角 · WASD/Space/C 飞行 · 贴地自动着陆（步行/水中 F 起飞）'],
+      ['2. 星际远航', 'K 星图 / M 目录选星 · G 对准 · P 自动巡航直达'],
+      ['3. 博物摄影', 'Y 扫描生态 · U 万物图鉴 · O 定格拍照 · , 全部键位'],
     ];
     for (const [lead, text] of items) {
       const span = document.createElement('span');
@@ -1040,6 +1074,12 @@ export class SettingsModal {
 
     const actions = document.createElement('div');
     actions.className = 'ue-onboard-actions';
+    const keysBtn = document.createElement('button');
+    keysBtn.type = 'button';
+    keysBtn.className = 'ue-set-btn';
+    keysBtn.textContent = '查看全部键位 (,)';
+    keysBtn.addEventListener('click', () => this.openToKeybindings());
+
     const hideBtn = document.createElement('button');
     hideBtn.type = 'button';
     hideBtn.className = 'ue-set-btn';
@@ -1053,8 +1093,13 @@ export class SettingsModal {
     closeBtn.setAttribute('aria-label', '暂时收起新手引导');
     closeBtn.addEventListener('click', () => this.dismissOnboarding(false));
 
-    actions.append(hideBtn, closeBtn);
+    actions.append(keysBtn, hideBtn, closeBtn);
     bar.append(steps, actions);
+    bar.addEventListener('mouseenter', () => this.clearOnboardingTimer());
+    bar.addEventListener('focusin', () => this.clearOnboardingTimer());
+    bar.addEventListener('mouseleave', () => {
+      if (this.store.get().showOnboarding && !bar.hidden) this.showOnboardingBanner();
+    });
     (document.getElementById('flight-footer') ?? document.body).append(bar);
     this.onboardingBar = bar;
 

@@ -61,6 +61,8 @@ export interface GlbLoaderOptions {
   readonly now?: () => number;
   /** 单文件上限，防止误引用超大资产；默认 32 MiB。 */
   readonly maxBytes?: number;
+  /** Optional hook called once per merged batch material (e.g. attach aerial perspective haze). */
+  readonly onMaterial?: (material: MeshStandardNodeMaterial) => void;
 }
 
 export class GlbLoader {
@@ -112,6 +114,7 @@ export class GlbLoader {
 
     const batches: GlbBatch[] = merged.map((batch) => {
       const material = createBatchMaterial(batch.material);
+      this.options.onMaterial?.(material);
       const bytes = geometryBytes(batch.geometry);
       return {
         name: batch.name,
