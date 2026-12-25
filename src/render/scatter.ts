@@ -208,7 +208,7 @@ export const createScatterLayer = (spinAxis: Vec3): ScatterLayer => {
   const grassMat = new MeshStandardNodeMaterial();
   grassMat.side = DoubleSide;
   grassMat.vertexColors = true;
-  grassMat.colorNode = color(0x7d984c);
+  grassMat.colorNode = color(0x8cab56);
   grassMat.roughnessNode = float(0.88);
   grassMat.metalnessNode = float(0);
 
@@ -223,7 +223,7 @@ export const createScatterLayer = (spinAxis: Vec3): ScatterLayer => {
   const canopyGeo = stylizedCanopyGeometry();
   const canopyMat = new MeshStandardNodeMaterial();
   canopyMat.side = DoubleSide;
-  canopyMat.color.setHex(0x5d8448);
+  canopyMat.color.setHex(0x6c9552);
   canopyMat.vertexColors = true;
   canopyMat.roughnessNode = float(0.86);
   canopyMat.metalnessNode = float(0);
@@ -242,7 +242,10 @@ export const createScatterLayer = (spinAxis: Vec3): ScatterLayer => {
   const obstacles: Obstacle[] = [];
   let obstacleProvider: (() => readonly Obstacle[]) | null = null;
   const air = createScatterAir();
-  for (const m of [...meshes, ...distant.meshes]) air.attach(m.material);
+  for (const m of [...meshes, ...distant.meshes]) {
+    const role = m === rock || m === treeTrunk || m === distant.rock ? 'stone' : 'foliage';
+    air.attach(m.material, role);
+  }
   let detailed = new Set<number>();
   for (const m of meshes) {
     m.frustumCulled = false;
@@ -488,7 +491,7 @@ export const createScatterLayer = (spinAxis: Vec3): ScatterLayer => {
     },
     setObstacleProvider(provider) { obstacleProvider = provider; },
     setPilotTint(active) {
-      canopyMat.color.setHex(active ? 0x5c8b68 : 0x5d8448);
+      canopyMat.color.setHex(active ? 0x669972 : 0x6c9552);
       trunkMat.color.setHex(active ? 0x4e4434 : 0x5a412d);
       distant.setPilotTint(active);
     },

@@ -6,6 +6,7 @@ import type { Vec3 } from '../core/vec3.ts';
 import type { AtmosphereNodes } from './atmosphere.ts';
 import type { SurfaceStyle } from '../universe/bodies.ts';
 import { createCloudVolume } from './clouds.ts';
+import { attachStylizedLighting, updateStylizedLighting, type StylizedRole } from './stylizedLighting.ts';
 
 type V = Node<'vec3'>;
 type F = Node<'float'>;
@@ -17,6 +18,11 @@ const tmpLunarGround = new Color();
 const tmpLunarBounce = new Color(0x101b32);
 const tmpStyleSky = new Color();
 const tmpStyleGround = new Color();
+const tmpFogTint = new Vector3(0.32, 0.58, 0.92);
+
+export function computeScatterFogMask(camAlt: number, day: number): number {
+  return (1 - ease(4500, 16000, camAlt)) * Math.max(0, Math.min(1, day));
+}
 
 const STYLE_FILL: Readonly<Record<string, { sky: number; ground: number; skyInt: number; ambInt: number }>> = {
   volcanic: { sky: 0xc87f5a, ground: 0x702c1b, skyInt: 1.45, ambInt: 0.34 },
@@ -173,11 +179,15 @@ export function createScatterAir() {
   const gain=mix(vec3(1),directGain(mu,optics).mul(visibility),active);
   const T=exp(beta.mul(distance.negate()));
   const haze=vec3(1).sub(T).mul(tint);
-  function attach(m:MeshStandardNodeMaterial) {
+  function attach(m:MeshStandardNodeMaterial, role:StylizedRole='foliage') {
+    // WP2-R2：必须先 attachStylizedLighting（内层），再 filterSun（外层），
+    // 确保风格化项读取的是经过大气消光与云影衰减后的 lightColor，而不是未衰减的正午太阳光。
+    attachStylizedLighting(m,role);
     filterSun(m,gain);
     applyViewPath(m,T,haze);
   }
-  function update(air?:AtmosphereNodes, lunar = false) {
+  function update(air?:AtmosphereNodes, lunar = false, altitude = 0, style?:SurfaceStyle, planetshine = 0) {
+    updateStylizedLighting(altitude, style ?? (lunar ? 'lunar' : 'temperate'), planetshine);
     if(!air){
       active.value=deck.enabled.value=0;
       beta.value.setScalar(lunar ? 0.00046 : 0);
@@ -197,12 +207,15 @@ export function createScatterAir() {
     deck.cloudTint.value.copy(air.clouds.cloudTint.value);
     deck.metricY.value=air.clouds.metricY.value;
     optics.value.copy(air.rayleigh.value).multiplyScalar(air.scaleHeight.value);
-    beta.value.copy(air.rayleigh.value).addScalar(1.45e-6);
+    const camAlt = Math.max(0, observer.value.length() - radius.value);
     const elev=observer.value.dot(sun.value)/observer.value.length();
     const day=ease(-0.13,0.52,elev);
     const dusk=ease(-0.21,0.07,elev)*(1-ease(0.06,0.43,elev));
+    const fogMask = computeScatterFogMask(camAlt, day);
+    beta.value.copy(air.rayleigh.value).addScalar(1.45e-6 + fogMask * 0.000040);
     tint.value.set(0.015+day*0.92+dusk*0.64,0.023+day*0.89+dusk*0.29,0.05+day*0.85+dusk*0.33)
-      .multiply(air.stellarTint.value).multiplyScalar(air.sunIntensity.value/3.4);
+      .multiply(air.stellarTint.value).multiplyScalar(air.sunIntensity.value/3.4)
+      .lerp(tmpFogTint, fogMask * 0.22);
   }
   return {attach,update,dispose:deck.dispose};
 }

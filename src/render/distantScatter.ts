@@ -373,10 +373,10 @@ function patches(tiles: ScatterTiles, ground: ScatterGround, camera: Vec3, edge:
 }
 
 export function createDistantScatter() {
-  const tree = batch(crowns(false), TREE_MAX, 0x557b46);
-  const grove = batch(crowns(true), GROVE_MAX, 0x537846);
+  const tree = batch(crowns(false), TREE_MAX, 0x648f52);
+  const grove = batch(crowns(true), GROVE_MAX, 0x608b50);
   const rock = batch(makeStone(false), ROCK_MAX, 0x8a8175);
-  const shrub = batch(shrubMound(), SHRUB_MAX, 0x769448);
+  const shrub = batch(shrubMound(), SHRUB_MAX, 0x86a655);
   const meshes = [tree, grove, rock, shrub];
   const basis = makeBasis();
   tree.castShadow = false;

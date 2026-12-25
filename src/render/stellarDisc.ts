@@ -166,9 +166,10 @@ export class StellarDisc extends Mesh<SphereGeometry, MeshBasicNodeMaterial> {
     const dv = nearView.sub(centerView);
     const ax = abs(dv.x);
     const ay = abs(dv.y);
-    const anamorphic = exp(ay.mul(ay).mul(-28))
-      .mul(exp(ax.mul(-1.5)))
-      .mul(0.18)
+    // 细锐克制的横向光学星芒（参考 06）
+    const anamorphic = exp(ay.mul(ay).mul(-140))
+      .mul(exp(ax.mul(-2.2)))
+      .mul(0.11)
       .mul(edgeFade);
     const flareTint = mix(tintRgb, vec3(0.76, 0.88, 1.0), 0.36);
 

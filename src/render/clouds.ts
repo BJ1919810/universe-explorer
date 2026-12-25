@@ -242,10 +242,11 @@ export function createCloudVolume(shape: BodyShape | undefined, atmosphereHeight
 
     const anvilTaper = mix(float(0.84), float(1.16), hNorm);
     const shapeSignal = baseShape.mul(heightEnv);
-    const threshold = float(1).sub(cov.mul(0.95)).mul(anvilTaper).mul(mix(float(0.40), float(0.36), orbit));
+    const threshold = float(1).sub(cov.mul(0.95)).mul(anvilTaper).mul(mix(float(0.36), float(0.34), orbit));
     // A distant ray may cross a whole billow in one interval. Filter the
     // boundary before extinction, so adjacent rays cannot resolve slices.
-    const softness = mix(float(0.24), float(0.29), orbit);
+    // WP3：收紧云体密度边界，雕塑饱满挺拔的手绘感积云轮廓。
+    const softness = mix(float(0.18), float(0.24), orbit);
     const blur = footprint.mul(0.092);
     const coarse = smoothstep(threshold.sub(blur), threshold.add(softness).add(blur), shapeSignal).toVar();
 
@@ -421,16 +422,17 @@ export function createCloudVolume(shape: BodyShape | undefined, atmosphereHeight
             const heightFrac = clamp(h.sub(base).div(deckThickness), 0, 1);
             // 强化顶亮底暗 3D 体积对比：云顶暖白透亮、云腰/云腹呈清晰天蓝或暮光柔紫影
             const beer = exp(tauSun.mul(-2.30));
-            const multiScatter = exp(tauSun.mul(-0.50)).mul(0.28);
-            const powder = mix(float(1), float(1).sub(beer.mul(0.42)), float(1).sub(orbit.mul(0.5)));
-            const heightLift = mix(float(0.32), float(1.24), smoothstep(0.0, 0.82, heightFrac));
+            const multiScatter = exp(tauSun.mul(-0.50)).mul(0.32);
+            const powder = mix(float(1), float(1).sub(beer.mul(0.34)), float(1).sub(orbit.mul(0.5)));
+            const heightLift = mix(float(0.42), float(1.24), smoothstep(0.0, 0.82, heightFrac));
             const sunlight = max(beer, multiScatter).mul(powder).mul(heightLift);
 
             const mu = dot(normalize(point), sun);
             const dusk = smoothstep(-0.14, 0.04, mu).mul(float(1).sub(smoothstep(0.06, 0.30, mu)));
-            const dayTop = mix(vec3(0.48, 0.72, 0.98), vec3(0.22, 0.36, 0.60), orbit);
-            const dayBot = mix(vec3(0.14, 0.28, 0.56), vec3(0.06, 0.11, 0.24), orbit);
-            const duskTop = vec3(0.96, 0.56, 0.46);
+            // 云顶清透奶油白、云腰/云腹淡粉蓝，彻底去灰泥底
+            const dayTop = mix(vec3(0.62, 0.80, 1.02), vec3(0.22, 0.36, 0.60), orbit);
+            const dayBot = mix(vec3(0.30, 0.46, 0.76), vec3(0.06, 0.11, 0.24), orbit);
+            const duskTop = vec3(0.98, 0.68, 0.56);
             const duskBot = vec3(0.32, 0.24, 0.52);
             const ambTop = mix(dayTop, duskTop, dusk.mul(float(1).sub(orbit)));
             const ambBot = mix(dayBot, duskBot, dusk.mul(float(1).sub(orbit)));
@@ -439,11 +441,11 @@ export function createCloudVolume(shape: BodyShape | undefined, atmosphereHeight
             const dip = max(0, h.mul(2).div(r)).sqrt();
             const direct = smoothstep(-0.025, 0.19, mu.add(dip));
             const diffuse = smoothstep(-0.17, 0.32, mu);
-            const sunTint = mix(vec3(1.42, 0.66, 0.26), vec3(1.0, 0.99, 0.95), smoothstep(0.02, 0.28, mu));
+            const sunTint = mix(vec3(1.34, 0.66, 0.26), vec3(1.16, 1.14, 1.08), smoothstep(0.02, 0.28, mu));
             // 夜间薄纱月光柔蓝调，避免深黑墨斑遮挡夜空银河与繁星
             const nightCloud = mix(vec3(0.014, 0.024, 0.046), vec3(0.032, 0.052, 0.092), heightFrac);
             const lit = mix(nightCloud, ambient, diffuse)
-              .add(sunTint.mul(sunlight).mul(phaseGain).mul(1.68).mul(direct))
+              .add(sunTint.mul(sunlight).mul(phaseGain).mul(1.92).mul(direct))
               .mul(cloudTint)
               .mul(stellarTint);
 

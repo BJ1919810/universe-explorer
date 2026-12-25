@@ -57,6 +57,7 @@ export interface DebugApi {
   openBookmarks(open: boolean): void;
   saveBookmark(title?: string, note?: string): ReturnType<ExplorerApp['saveBookmark']>;
   settingsStatus(): ReturnType<ExplorerApp['settingsStatus']>;
+  postProcessStatus(): ReturnType<ExplorerApp['postProcessStatus']>;
   openSettings(open: boolean): void;
   applySettings(partial: Parameters<ExplorerApp['applySettings']>[0]): ReturnType<ExplorerApp['applySettings']>;
   codexStatus(): ReturnType<ExplorerApp['codexStatus']>;
@@ -199,6 +200,10 @@ const stub = (err: unknown): DebugApi => ({
   openBookmarks: () => undefined,
   saveBookmark: () => null as unknown as ReturnType<ExplorerApp['saveBookmark']>,
   settingsStatus: () => null as unknown as ReturnType<ExplorerApp['settingsStatus']>,
+  postProcessStatus: () => ({ enabled: false, active: false, backend: 'webgl2' as const,
+    reason: 'boot failed', config: { threshold: 1.22, strength: 0.18, radius: 0.62, exposure: 1.18,
+      vibrance: 0.05, shadowLift: [0.005, 0.010, 0.020] as readonly [number, number, number] },
+    disposed: true, renderCount: 0 }),
   openSettings: () => undefined,
   applySettings: () => null as unknown as ReturnType<ExplorerApp['applySettings']>,
   codexStatus: () => null as unknown as ReturnType<ExplorerApp['codexStatus']>,
@@ -343,6 +348,7 @@ const boot = async (): Promise<void> => {
       debugMode: (params.get('mode') as DebugMode) ?? 'shaded',
       // M2.0 对照实验：关闭 skirt 以确认近景「黑色楔形」是否为裙边几何。
       skirt: params.get('skirt') !== '0',
+      postProcessing: params.get('post') !== '0',
       features: parseFeatures(params.get('off')),
       // 统一全宇宙模式下默认开启 ECO-01 宜居母星生态；自动化测试保持按参数精确控制。
       ecologyPilot: ecologyEnabled,
@@ -451,6 +457,7 @@ const boot = async (): Promise<void> => {
     openBookmarks: (open) => app.openBookmarks(open),
     saveBookmark: (title, note) => app.saveBookmark(title, note),
     settingsStatus: () => app.settingsStatus(),
+    postProcessStatus: () => app.postProcessStatus(),
     openSettings: (open) => app.openSettings(open),
     applySettings: (partial) => app.applySettings(partial),
     codexStatus: () => app.codexStatus(),

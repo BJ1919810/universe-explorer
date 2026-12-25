@@ -122,10 +122,10 @@ function resolveAtmospherePalette(body: BodyDefinition): AtmospherePalette {
   if (body.kind === 'gasgiant') {
     if (isCoolGasGiant(body)) {
       return {
-        inner: 0x4ec6e8,
-        core: 0xd4f7ff,
-        outer: 0x1c5c8c,
-        nightRim: 0x2a6696,
+        inner: 0x56d4ec,
+        core: 0xe2fbff,
+        outer: 0x166f96,
+        nightRim: 0x1e4f86,
       };
     }
     return {
@@ -362,8 +362,9 @@ export function createPlanetProxy(
   const thin = pow(grazing, giant ? 9.0 : 9.5).mul(giant ? 0.61 : 1.15);
   const scatter = color(palette.inner).mul(pow(grazing, giant ? 5.4 : 4.6)).mul(giant ? 0.30 : 0.48)
     .add(color(palette.core).mul(thin)).mul(sunArc).mul(stellarTint);
-  const night = color(palette.nightRim).mul(pow(grazing, 6)).mul(0.012)
-    .add(vec3(0.00055, 0.0011, 0.0028));
+  // 暗面保留极淡深靛深度与轮廓，不硬切成纯黑圆盘（严格局限于盘面，不污染深空）
+  const night = color(palette.nightRim).mul(pow(grazing, 6)).mul(0.022)
+    .add(vec3(0.0012, 0.0022, 0.0052));
   // Trace the ray from the cloud tops towards the sun in planet-radius
   // units. Only the planet currently wearing the shared annulus can cast
   // its shadow. Avoid a singularity at equinox or on the nightside.
@@ -406,7 +407,7 @@ export function createPlanetProxy(
   const rLimb = length(nearest);
   const safeLimb = nearest.div(max(rLimb, float(1e-4)));
   const atmoRatio = (body.atmosphere?.height ?? 100_000) / Math.max(1, body.radius);
-  const atmoScale = giant ? 3.9 : Math.max(2.8, Math.min(12.0, 0.065 / Math.max(0.004, atmoRatio)));
+  const atmoScale = giant ? 4.6 : Math.max(2.8, Math.min(12.0, 0.065 / Math.max(0.004, atmoRatio)));
   const rayleighGain = giant
     ? 0.53
     : Math.max(0.22, Math.min(1.15, (body.atmosphere?.rayleigh[2] ?? 22.4e-6) / 22.4e-6));
@@ -417,11 +418,11 @@ export function createPlanetProxy(
   const world = modelWorldMatrix.mul(vec4(safeLimb, 0)).xyz;
   const worldLimb = world.div(length(world).max(1e-6));
   const limbSun = dot(worldLimb, sW);
-  const sunPhase = smoothstep(-0.12, 0.82, limbSun);
-  const innerBand = exp(h.mul(-62)).mul(0.92);
-  const midBand = exp(h.mul(-18)).mul(0.19);
-  const outerBand = exp(h.mul(-7.6)).mul(0.066);
-  const edgeFade = float(1).sub(smoothstep(0.18, 0.31, h));
+  const sunPhase = smoothstep(-0.24, 0.78, limbSun);
+  const innerBand = exp(h.mul(-44)).mul(0.98);
+  const midBand = exp(h.mul(-11)).mul(0.26);
+  const outerBand = exp(h.mul(-4.8)).mul(0.095);
+  const edgeFade = float(1).sub(smoothstep(0.24, 0.40, h));
   const outward = float(1).sub(smoothstep(0, 0.45, along));
 
   const haloTint = mix(

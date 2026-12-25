@@ -45,6 +45,7 @@ import {
 } from 'three/tsl';
 import { mulberry32 } from '../core/hash.ts';
 import { applyViewPath, directGain, filterSun } from './daylight.ts';
+import { attachStylizedLighting } from './stylizedLighting.ts';
 import { createOcean } from './ocean.ts';
 import { woodlandColor, woodlandFloorDetail, woodlandMap } from './woodland.ts';
 import type { AtmosphereNodes } from './atmosphere.ts';
@@ -150,8 +151,8 @@ export const biomeAlbedo = (seaLevel = 0) => {
   const bare = smoothstep(float(0.45), float(0.75), slope);
   base = mix(base, color(BIOME_COLORS.rock), bare);
 
-  // 坡度压暗：保留层次但不压成死黑（M2.0）
-  const shade = clamp(float(1).sub(slope.mul(1.5)), 0.55, 1);
+  // 坡度压暗：保留层次但不压成死黑（M2.0 / WP4 收敛，陡崖交给冷蓝影色而非乘性压黑）
+  const shade = clamp(float(1).sub(slope.mul(0.95)), 0.68, 1);
   // 轻微去饱和：地表反照率在本作的光照强度下容易过艳，
   // 与真实行星表面（沙、苔、森林）相比需要更灰一些。
   const lum = dot(base, vec3(0.2126, 0.7152, 0.0722));
@@ -500,10 +501,17 @@ export class TerrainMaterials {
       return mix(ash,color(0xc38a58),smoothstep(0.2,0.6,slope).mul(0.6));
     }
     if (this.style === 'lunar') {
+      // WP5 霜月双海拔：近地深靛暗岩山脊 + 平滑冷青灰月壤；高空/轨道柔润霜白雕琢陨坑。
       const high = smoothstep(float(-2400), float(3800), elevation);
-      const regolith = mix(vec3(0.126, 0.179, 0.256), vec3(0.35, 0.47, 0.60), high);
-      const slopeDark = float(1).sub(smoothstep(0.18, 0.58, slope).mul(0.26));
-      return regolith.mul(slopeDark);
+      const alt = length(this.cameraFixed).sub(this.bodyRadius);
+      const highOrbit = smoothstep(10000, 26000, alt);
+      const nearRegolith = mix(vec3(0.016, 0.030, 0.052), vec3(0.052, 0.078, 0.104), high);
+      const nearCliff = vec3(0.006, 0.014, 0.036);
+      const near = mix(nearRegolith, nearCliff, smoothstep(0.14, 0.44, slope));
+      const farFrost = mix(vec3(0.52, 0.62, 0.74), vec3(0.80, 0.88, 0.96), high);
+      const farCliff = mix(vec3(0.28, 0.36, 0.50), vec3(0.42, 0.52, 0.66), high);
+      const far = mix(farFrost, farCliff, smoothstep(0.30, 0.62, slope));
+      return mix(near, far, highOrbit);
     }
     const high = smoothstep(float(-2400),float(3800),attribute('elevation','float'));
     return mix(vec3(0.24,0.07,0.035),vec3(0.62,0.29,0.14),high);
@@ -569,8 +577,12 @@ export class TerrainMaterials {
     m.normalNode = micro.normal;
     if (this.style === 'lunar' || this.style === 'martian' || this.style === 'ice' || this.style === 'basalt') {
       const stone = this.brokenStone();
-      albedo = albedo.mul(stone.gain);
-      m.normalNode = transformNormalToView(normalize(micro.world.add(stone.relief)));
+      // WP5：近地霜月收敛 brokenStone 过密碎颗粒，保留平滑冷青灰月壤与雕琢岩脊
+      const lunarSmooth = this.style === 'lunar'
+        ? float(1).sub(smoothstep(10000, 26000, length(this.cameraFixed).sub(this.bodyRadius))).mul(0.80)
+        : float(0);
+      albedo = albedo.mul(mix(stone.gain, float(1), lunarSmooth));
+      m.normalNode = transformNormalToView(normalize(micro.world.add(stone.relief.mul(float(1).sub(lunarSmooth.mul(0.70))))));
     }
     if (atmosphere !== undefined) {
       const d = normalize(positionWorld);
@@ -602,11 +614,13 @@ export class TerrainMaterials {
             })();
         const elev = attribute('elevation', 'float').sub(this.seaLevel);
         const lum = dot(albedo, vec3(0.2126, 0.7152, 0.0722));
-        // 适度提纯色彩饱和度（+24%）并让浅海砂底在低空呈现通透暖白金沙底，衬出碧绿翡翠海水
-        const vibrant = mix(vec3(lum, lum, lum), albedo, float(1.24));
+        // WP4：近地收敛全局去饱和，提纯明快翠绿/暖阳嫩黄绿大色面，陡坡转冷青蓝雕琢崖影
+        const vibrant = mix(vec3(lum, lum, lum), albedo, float(1.36));
         const shallowSandMask = float(1).sub(smoothstep(float(-14), float(-0.2), elev))
           .mul(smoothstep(float(-28), float(-6), elev));
-        let animeCol = mix(vibrant.mul(vec3(0.98, 1.06, 0.96)), color(0xd2c494), shallowSandMask.mul(0.65));
+        let animeCol = mix(vibrant.mul(vec3(1.00, 1.08, 0.94)), color(0xd2c494), shallowSandMask.mul(0.65));
+        const cliffSlope = smoothstep(float(0.42), float(0.72), attribute('slope', 'float'));
+        animeCol = mix(animeCol.mul(vec3(1.05, 1.10, 0.86)), animeCol.mul(vec3(0.74, 0.86, 1.08)), cliffSlope.mul(0.78));
 
         // ── 林缘地表层次（仅近景陆地 + 试点外生效，零影响 V01/Beach/V10/V12/ECO-01B） ──
         if (this.woodland) {
@@ -666,6 +680,7 @@ export class TerrainMaterials {
 
         albedo = mix(albedo, animeCol, animeWeight);
         const beam=directGain(mu,atmosphere.rayleigh.mul(atmosphere.scaleHeight));
+        attachStylizedLighting(m, 'terrain');
         filterSun(m,mix(vec3(1),beam,this.atmosphereStrength).mul(air.sunVisibility));
         // Removed uncorrelated orbital microTex forest/landTone modulation so continents
         // derive solely from ClimateField + woodlandMap + real terrain elevation at all altitudes.
@@ -742,40 +757,43 @@ export class TerrainMaterials {
       return m;
     } else if (this.style === 'lunar') {
       const altitude = length(this.cameraFixed).sub(this.bodyRadius);
-      const nearSurface = float(1).sub(smoothstep(10_000, 48_000, altitude));
+      const nearSurface = float(1).sub(smoothstep(10_000, 26_000, altitude));
       const nearDust = float(1).sub(smoothstep(1_800, 18_000, altitude));
+      const valley = float(1).sub(smoothstep(-1400, 1800, attribute('elevation', 'float')));
 
       // Area-light planetshine bounce
       const N = normalize(normalWorld);
       const pWrap = clamp(dot(N, this.planetshineDir).mul(0.62).add(0.38), 0, 1);
       const earthshine = albedo.mul(this.planetshineColor).mul(vec3(0.46, 0.58, 0.86))
-        .mul(pWrap).mul(this.planetshineStrength).mul(0.56);
+        .mul(pWrap).mul(this.planetshineStrength).mul(0.36);
       const penumbra = float(1).sub(smoothstep(-0.06, 0.35, dot(N, this.lunarSunDir)));
       const bounce = vec3(0.003, 0.008, 0.026).mul(penumbra).mul(nearSurface);
 
-      // Grazing silver-blue ridge rim sheen
+      // WP5：亮银青脊线边缘光（Rim），近地强化、高空平滑收敛
       const viewDir = normalize(positionWorld.negate());
       const ndotv = clamp(dot(viewDir, N), 0, 1);
-      const fresnel = pow(float(1).sub(ndotv), float(2.4));
+      const fresnel = pow(float(1).sub(ndotv), float(3.2));
       const sunRim = smoothstep(-0.25, 0.55, dot(N, this.lunarSunDir));
       const parentRim = smoothstep(-0.20, 0.65, dot(N, this.planetshineDir)).mul(this.planetshineStrength);
       const rimMask = sunRim.mul(0.45).add(parentRim.mul(0.80)).clamp(0, 1);
-      const rimTint = mix(vec3(0.54, 0.72, 0.96), this.planetshineColor.mul(1.24).min(vec3(1.15)), this.planetshineStrength);
-      const rimGlow = rimTint.mul(fresnel).mul(rimMask).mul(0.14).mul(nearSurface);
+      const rimTint = mix(vec3(0.72, 0.92, 1.18), this.planetshineColor.mul(1.30).min(vec3(1.20)), this.planetshineStrength);
+      const rimGlow = rimTint.mul(fresnel).mul(rimMask).mul(0.20).mul(nearSurface);
 
-      // Ultra-subtle low-altitude cool-blue exosphere/dust aerial perspective
+      // 柔和湛蓝低空谷雾：集中于低洼谷地，随高度衰减
       const dist = length(positionWorld);
-      const dustFactor = float(1).sub(exp(dist.mul(-0.00057))).mul(0.67).mul(nearDust);
+      const dustFactor = float(1).sub(exp(dist.mul(-0.00062))).mul(0.48).mul(nearDust)
+        .mul(valley.mul(0.72).add(0.28));
       const towardParent = pow(clamp(dot(normalize(positionWorld), this.planetshineDir), 0, 1), float(2.8));
       const dustColor = mix(
-        vec3(0.009, 0.031, 0.099),
-        this.planetshineColor.mul(vec3(0.026, 0.067, 0.20)),
+        vec3(0.004, 0.022, 0.075),
+        this.planetshineColor.mul(vec3(0.016, 0.048, 0.14)),
         this.planetshineStrength,
-      ).add(this.planetshineColor.mul(towardParent).mul(this.planetshineStrength).mul(0.032));
+      ).add(this.planetshineColor.mul(towardParent).mul(this.planetshineStrength).mul(0.022));
 
-      m.colorNode = albedo.mul(float(1).sub(dustFactor)).mul(vec3(0.9, 1.01, 1.12));
+      m.colorNode = albedo.mul(float(1).sub(dustFactor)).mul(vec3(0.88, 1.01, 1.14));
       m.emissiveNode = earthshine.add(bounce).add(rimGlow).mul(float(1).sub(dustFactor)).add(dustColor.mul(dustFactor));
-      m.roughnessNode = float(0.80);
+      // 高空霜白陨坑叠加淡淡青蓝天际边缘（由大气/巨星晕与 rim 共同构成）
+      m.roughnessNode = mix(float(0.94), float(0.78), float(1).sub(nearSurface));
       m.metalnessNode = float(0);
       return m;
     } else {

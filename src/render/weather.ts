@@ -109,6 +109,7 @@ export class WeatherParticleLayer {
   private readonly swayU = uniform(new Vector3(0, 0, 0)).setGroup(renderGroup); // x=amp, y=time*freq
   private override: WeatherOverride = 'auto';
   private activeKind: WeatherKind = 'clear';
+  private lunarStardust = false;
   private fadeAlpha = 0;
   private windPhase = 0;
   private readonly tmpQuat = new Quaternion();
@@ -167,6 +168,11 @@ export class WeatherParticleLayer {
     this.fadeAlpha = 1;
   }
 
+  /** 仅对程序化霜月启用轻柔星尘浮光；sol:moon 保持写实克制，不改变 resolveWeatherKind 契约。 */
+  setLunarStardust(enabled: boolean): void {
+    this.lunarStardust = enabled;
+  }
+
   diagnostics() {
     return {
       visible: this.mesh.visible,
@@ -184,6 +190,23 @@ export class WeatherParticleLayer {
 
     if (resolved === 'clear') {
       this.fadeAlpha = 0;
+      if (this.lunarStardust && ctx.enabled && !ctx.submerged &&
+          ctx.altitudeAboveGround <= MAX_ALTITUDE && this.override === 'auto') {
+        this.windPhase += Math.max(0, Math.min(dt, 0.1));
+        const mod = (v: number) => ((v % BOX_SIZE) + BOX_SIZE) % BOX_SIZE;
+        this.driftU.value.set(
+          mod(cameraPos[0] - this.windPhase * 0.22),
+          mod(cameraPos[1] + this.windPhase * 0.16),
+          mod(cameraPos[2] - this.windPhase * 0.11),
+        );
+        this.colorU.value.setRGB(0.24, 0.58, 0.92);
+        this.opacityU.value = 0.26;
+        this.scaleU.value.set(0.018, 0.018, 0.018);
+        this.swayU.value.set(0.14, this.windPhase * 0.6, 0);
+        this.mesh.quaternion.identity();
+        this.mesh.visible = true;
+        return;
+      }
       this.mesh.visible = false;
       this.opacityU.value = 0;
       return;

@@ -183,7 +183,7 @@ export const createAtmosphereNodes = (params: AtmosphereParams, shape?: BodyShap
       // the camera. A high observer sees the illuminated column below.
       const observerH=max(0,heightAboveSurface(scaled(o,axisScaleY))).div(scaleHeight);
       const nearSky=float(1).sub(smoothstep(0.5,3,observerH));
-      const gain=temperate ? mix(vec3(2.5),vec3(0.84,2.56,5.65),nearSky) : vec3(2.5);
+      const gain=temperate ? mix(vec3(2.5),vec3(0.74,2.42,5.85),nearSky) : vec3(2.5);
       const phaseCoeff=rayleigh.mul(phase).mul(gain.mul(daylight.mul(low)).add(1)).add(mie.mul(aerosolPhase));
       const sun = scaled(sunDirection, axisScaleY);
       const sunA = dot(sun, sun);
@@ -273,7 +273,7 @@ export const createAtmosphereNodes = (params: AtmosphereParams, shape?: BodyShap
     const rim=exp(elevation.mul(-7));
     const toward=dot(d,sunDirection).mul(0.5).add(0.5);
     // 行星近地暮光：向阳地平线呈澄澈琥珀金橘、背阳呈现柔珊瑚粉（金星带）、天顶呈清透暮蓝紫（轨道平滑退回物理晨昏线）
-    const warm=mix(vec3(0.86,0.42,0.52),vec3(1.32,0.58,0.22),toward);
+    const warm=mix(vec3(0.76,0.54,0.66),vec3(1.06,0.72,0.44),toward);
     const sky=mix(vec3(0.24,0.28,0.62),warm,rim);
     const near=float(1).sub(smoothstep(12000,80000,length(u).sub(planetRadius)));
     const diffuse=temperate ? mix(vec3(0.36,0.17,0.105),sky,near) : vec3(0.36,0.17,0.105);
@@ -293,12 +293,40 @@ export const createAtmosphereNodes = (params: AtmosphereParams, shape?: BodyShap
     const daylight = smoothstep(0.04, 0.45, mu);
     const low = mix(vec3(1), vec3(0.68, 0.90, 1.08), daylight);
     const cooling = temperate ? mix(low, vec3(0.38, 0.77, 1.04), orbit) : vec3(1);
-    const scatterLight = air.xyz.add(indirect).mul(cooling).add(rimLight);
+    // 近地清透粉青地平线：沿视线仰角带轻柔提亮，4–18 km 平滑归零，V03/轨道零污染。
+    const skyElev = abs(dot(normalize(u), v));
+    const sunElevation = dot(normalize(u), sunDirection);
+    const horizonGlow = temperate
+      ? vec3(0.085, 0.112, 0.148).mul(exp(skyElev.mul(-9.0)))
+        .mul(smoothstep(0.18, 0.50, sunElevation))
+        .mul(float(1).sub(smoothstep(4000, 18000, altitude)))
+      : vec3(0);
+    const scatterLight = air.xyz.add(indirect).mul(cooling).add(rimLight).add(horizonGlow);
     const shade=surface ? clouds.shadowMasked(o.add(d.mul(limit)),sunDirection,planetRadius,
       max(skip,smoothstep(155000,180000,altitude))) : float(1);
+    let radiance = scatterLight.mul(strength).mul(volume.w).add(volume.xyz);
+    let transmission = mix(vec3(1),direct,strength).mul(volume.w);
+    // WP3-R1 近地指数高度雾：仅在 0–16 km 白昼/黄昏生效，午夜与 V03(30km) 严格归零，
+    // 按实际视线距离 + 低谷高度权重拉出 3–4 层粉蓝空气透视。
+    if (surface && temperate) {
+      const fogAlt = float(1).sub(smoothstep(4500, 16000, altitude));
+      const fogDay = smoothstep(-0.04, 0.36, sunElevation);
+      const fogDusk = smoothstep(-0.16, 0.04, sunElevation).mul(float(1).sub(smoothstep(0.05, 0.32, sunElevation)));
+      const surfPos = o.add(d.mul(limit));
+      const surfH = max(0, heightAboveSurface(scaled(surfPos, axisScaleY)));
+      const valleyFactor = exp(surfH.div(float(-3200)));
+      const fogRaw = float(1).sub(exp(limit.mul(-0.000075).mul(valleyFactor.mul(0.55).add(0.45))))
+        .mul(smoothstep(220, 1800, limit));
+      const fogAmt = clamp(fogRaw, 0, 0.36).mul(fogAlt).mul(strength).mul(fogDay.add(fogDusk.mul(0.45)));
+      const dayFogCol = vec3(0.32, 0.58, 0.92);
+      const duskFogCol = mix(vec3(0.48, 0.38, 0.58), vec3(0.76, 0.56, 0.44), toward);
+      const fogColor = mix(duskFogCol, dayFogCol, fogDay).mul(stellarTint);
+      radiance = radiance.mul(float(1).sub(fogAmt)).add(fogColor.mul(fogAmt));
+      transmission = transmission.mul(float(1).sub(fogAmt));
+    }
     return {
-      radiance:scatterLight.mul(strength).mul(volume.w).add(volume.xyz),
-      transmission:mix(vec3(1),direct,strength).mul(volume.w),
+      radiance,
+      transmission,
       sunVisibility:mix(shade,float(1),smoothstep(68000,155000,altitude)),
     };
   }

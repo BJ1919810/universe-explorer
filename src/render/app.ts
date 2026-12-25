@@ -1,4 +1,6 @@
 import { updateSkyFill } from './daylight.ts';
+import { PostProcessPipeline, shouldEnablePost } from './postProcess.ts';
+import { disposeStylizedLighting, initStylizedLighting } from './stylizedLighting.ts';
 import { TerrainProbe } from '../dev/terrainProbe.ts';
 import { type TerrainDescriptor } from '../planet/source.ts';
 import { equatorialRadius, surfaceCoordinates, surfacePoint, type BodyShape } from '../planet/shape.ts';
@@ -330,6 +332,8 @@ export interface AppOptions {
   readonly debugMode: DebugMode;
   readonly features: FeatureFlags;
   readonly skirt: boolean;
+  /** WP1：选择性后处理总开关（?post=0 或 low 档旁路）。 */
+  readonly postProcessing: boolean;
   /** ECO-01B：0001 温带林缘的 GLB 花坡试点（默认关闭，旧散布不变）。 */
   readonly ecologyPilot: boolean;
   /** 试点密度档位：low=0.55 / medium=1 / high=1.5。 */
@@ -355,6 +359,7 @@ export const DEFAULT_APP_OPTIONS: AppOptions = {
   debugMode: 'shaded',
   features: ALL_FEATURES,
   skirt: true,
+  postProcessing: true,
   ecologyPilot: false,
   ecologyDensity: 1,
   startBodyId: M1_PLANET.id,
@@ -384,6 +389,7 @@ export class ExplorerApp {
   readonly system: SystemModel;
 
   private readonly renderer: WebGPURenderer;
+  private readonly postProcess: PostProcessPipeline;
   private readonly canvas: HTMLCanvasElement;
   private readonly scene = new Scene();
   private readonly camera = new PerspectiveCamera(60, 1, 0.1, 1e8);
@@ -538,6 +544,13 @@ export class ExplorerApp {
     this.renderer = renderer;
     this.backend = backend;
     this.options = options;
+    initStylizedLighting();
+    this.postProcess = new PostProcessPipeline(this.renderer, this.scene, this.camera, backend.actual);
+    this.postProcess.setEnabled(shouldEnablePost({
+      requested: options.postProcessing,
+      quality: 'medium',
+      backend: backend.actual,
+    }));
     this.world=options.world ?? proceduralWorld(options.oblate,options.syntheticDem);
     this.system=this.world.system;
     this.clockRate=options.timeScale;
@@ -604,14 +617,15 @@ export class ExplorerApp {
     this.scatter = createScatterLayer(this.activeRuntime.spinAxis);
     this.scene.add(this.scatter.grass, this.scatter.rock, this.scatter.treeCanopy, this.scatter.treeTrunk,
       ...this.scatter.distant.meshes);
-    const attachAir = (m: import('three/webgpu').MeshStandardNodeMaterial) => { this.scatter.air.attach(m); };
-    this.planetEcology = new PlanetEcologyLayer(this.scene, { onMaterial: attachAir });
+    const attachFoliage = (m: import('three/webgpu').MeshStandardNodeMaterial) => { this.scatter.air.attach(m, 'foliage'); };
+    const attachStone = (m: import('three/webgpu').MeshStandardNodeMaterial) => { this.scatter.air.attach(m, 'stone'); };
+    this.planetEcology = new PlanetEcologyLayer(this.scene, { onMaterial: attachFoliage });
     this.coralReef = new CoralReefLayer(this.scene, this.underwaterOptics);
-    this.landmark = new LandmarkLayer(this.scene, { onMaterial: attachAir });
+    this.landmark = new LandmarkLayer(this.scene, { onMaterial: attachStone });
     this.marineLife = new MarineLifeLayer(this.scene, this.underwaterOptics);
     this.aerialLife = new AerialLifeLayer(this.scene);
-    this.alienWorld = new AlienWorldLayer(this.scene, { onMaterial: attachAir });
-    this.summerMeadow = new SummerMeadowLayer(this.scene, { onMaterial: attachAir });
+    this.alienWorld = new AlienWorldLayer(this.scene, { onMaterial: attachStone });
+    this.summerMeadow = new SummerMeadowLayer(this.scene, { onMaterial: attachFoliage });
     this.weatherLayer = new WeatherParticleLayer(this.scene);
     this.planetaryRings = new PlanetaryRingSystem(this.scene);
     this.codex = new FullCodexStore(!options.manual);
@@ -649,7 +663,7 @@ export class ExplorerApp {
         this.camera.updateProjectionMatrix();
       },
       setClockRate: (rate) => { this.clockRate = rate; },
-      renderFreshFrame: () => { this.renderer.render(this.scene, this.camera); },
+      renderFreshFrame: () => { this.renderFrame(); },
       getCanvas: () => this.canvas,
       onCaptureFeedback: () => { this.soundscape.playShutter(); },
       onSaveBookmark: () => { this.bookmarkModal.captureCurrent(); },
@@ -727,7 +741,7 @@ export class ExplorerApp {
             observation,
           };
         },
-        renderFreshFrame: () => { this.renderer.render(this.scene, this.camera); },
+        renderFreshFrame: () => { this.renderFrame(); },
         getCanvas: () => this.canvas,
         onTeleport: (bm) => { this.teleportToBookmark(bm); },
         onNavigate: (bm) => {
@@ -818,6 +832,7 @@ export class ExplorerApp {
     this.renderer.toneMapping = ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.25;
     this.renderer.shadowMap.enabled = options.features.shadows;
+    if (this.postProcess.stats().reason) this.errors.push(this.postProcess.stats().reason);
 
     // 起始镜头：V01 轨道全景（对活动天体求解）
     const first=this.world.presets.find(p=>p.bodyId===this.activeBodyId) ?? this.world.presets[0]!;
@@ -1468,7 +1483,7 @@ export class ExplorerApp {
     });
     let scanThumb: string | undefined;
     if (peekAdded && !this.options.manual) {
-      this.renderer.render(this.scene, this.camera);
+      this.renderFrame();
       scanThumb = captureCanvasThumbnail(this.canvas) ?? undefined;
     }
     const added = this.codex.observe(
@@ -2052,7 +2067,7 @@ export class ExplorerApp {
     if (!entry) return false;
     let thumb: string | undefined;
     if (!this.options.manual) {
-      this.renderer.render(this.scene, this.camera);
+      this.renderFrame();
       thumb = captureCanvasCloseupThumbnail(this.canvas) ?? undefined;
     }
     const res = this.codex.recordCloseup(
@@ -2296,7 +2311,7 @@ export class ExplorerApp {
   }
 
   readback(): { mean: number; darkFraction: number; samples: number } {
-    this.renderer.render(this.scene, this.camera);
+    this.renderFrame();
     const c = document.createElement('canvas');
     c.width = 96;
     c.height = 54;
@@ -2316,7 +2331,7 @@ export class ExplorerApp {
   }
 
   analyzeFrame(sampleWidth = 160): FrameStats {
-    this.renderer.render(this.scene, this.camera);
+    this.renderFrame();
     const w = sampleWidth;
     const h = Math.max(1, Math.round((sampleWidth * this.canvas.height) / Math.max(1, this.canvas.width)));
     const c = document.createElement('canvas');
@@ -2401,7 +2416,7 @@ export class ExplorerApp {
   }
 
   readPixels(points: readonly (readonly [number, number])[]): (readonly [number, number, number])[] {
-    this.renderer.render(this.scene, this.camera);
+    this.renderFrame();
     const c = document.createElement('canvas');
     c.width = this.canvas.width;
     c.height = this.canvas.height;
@@ -2474,6 +2489,8 @@ export class ExplorerApp {
     if (this.discoveryTimer !== null) { window.clearTimeout(this.discoveryTimer); this.discoveryTimer = null; }
     this.stars.dispose();
     this.lunarSky.dispose();
+    this.postProcess.dispose();
+    disposeStylizedLighting();
     if (this.unlockAudioHandler !== null) {
       this.canvas.removeEventListener('pointerdown', this.unlockAudioHandler);
       window.removeEventListener('keydown', this.unlockAudioHandler);
@@ -2965,7 +2982,10 @@ export class ExplorerApp {
       (!body.surfaceStyle || body.surfaceStyle==='temperate') ? this.atmosphere : undefined;
     updateSkyFill(this.skyFill,this.ambient,feetDir,dot(feetDir,sunDir),
       initial.groundHeight+initial.altitudeAboveGround,localAir,this.options.features.sun,landable?body.surfaceStyle:undefined,planetshine);
-    this.scatter.air.update(localAir, body.surfaceStyle === 'lunar');
+    this.scatter.air.update(localAir, body.surfaceStyle === 'lunar',
+      landable ? initial.groundHeight + initial.altitudeAboveGround : 0,
+      landable ? body.surfaceStyle : undefined,
+      planetshine.strength);
 
     // 散布物：只在可登陆天体上、且相机近地时更新
     const barren=!!this.world.neighborhood && !!body.surfaceStyle && body.surfaceStyle!=='temperate';
@@ -3213,6 +3233,7 @@ export class ExplorerApp {
     const airDensity = atmo ? Math.exp(-Math.max(0, snapNow.altitudeAboveGround) / Math.max(1000, atmo.scaleHeight)) : 0;
     const camHNow = landable ? this.samplers.get(this.streamingBodyId)!.heightAt(feetDir).height : 0;
     const camCliNow = landable ? this.terrain.sampleClimate(feetDir, camHNow) : { temperature: 0.5, moisture: 0.5 };
+    this.weatherLayer.setLunarStardust(body.surfaceStyle === 'lunar' && !body.id.startsWith('sol:'));
     this.weatherLayer.update(cameraPos, dt, {
       style: body.surfaceStyle ?? 'temperate',
       altitudeAboveGround: snapNow.altitudeAboveGround,
@@ -3353,7 +3374,7 @@ export class ExplorerApp {
 
     if (render) {
       const renT0 = performance.now();
-      this.renderer.render(this.scene, this.camera);
+      this.renderFrame();
       renderMs = performance.now() - renT0;
       if (this.pendingFirstDrawBodyId === this.activeBodyId && landable && this.tiles.rootsReady() && this.tiles.renderKeys().length > 0) {
         this.recordTransition('firstTerrainDraw', this.activeBodyId, renderMs, `tiles=${this.tiles.renderKeys().length}`);
@@ -3427,11 +3448,22 @@ export class ExplorerApp {
     this.scannerOverlay.setSafeInsets({ topPx, bottomPx, leftPx: 30, rightPx: 204 });
   }
 
+  /** 统一渲染出口：所有主帧、截图、缩略图与像素分析共用同一条后处理链。 */
+  private renderFrame(): void {
+    this.postProcess.render();
+  }
+
+  postProcessStatus(): ReturnType<PostProcessPipeline['stats']> {
+    return this.postProcess.stats();
+  }
+
   private resize(): void {
     const w = Math.max(1, this.canvas.clientWidth || window.innerWidth);
     const h = Math.max(1, this.canvas.clientHeight || window.innerHeight);
-    this.renderer.setPixelRatio(this.computePixelRatio());
+    const dpr = this.computePixelRatio();
+    this.renderer.setPixelRatio(dpr);
     this.renderer.setSize(w, h, false);
+    this.postProcess.setSize(w * dpr, h * dpr);
     this.scannerOverlay.setViewport(w, h);
     this.syncScannerSafeInsets();
   }
@@ -3513,6 +3545,11 @@ export class ExplorerApp {
     this.qualityTier = quality;
     const splitPx = this.effectiveSplitThresholdPx();
     for (const rt of this.runtimes.values()) rt.tiles.setSplitThresholdPx(splitPx);
+    this.postProcess.setEnabled(shouldEnablePost({
+      requested: this.options.postProcessing,
+      quality,
+      backend: this.backend.actual,
+    }));
     this.resize();
   }
 

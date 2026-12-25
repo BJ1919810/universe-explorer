@@ -92,7 +92,7 @@ export function woodlandForestDetail(dir: Vec3, radius: number): WoodlandForestD
     (dir[1] * radius) / SOIL_NOISE.spacing + SOIL_NOISE.off[1],
     (dir[2] * radius) / SOIL_NOISE.spacing + SOIL_NOISE.off[2],
   );
-  const soil = clamp01(smooth01(0.52, 0.78, sn) * (0.30 + 0.70 * ecotone));
+  const soil = clamp01(smooth01(0.52, 0.78, sn) * (0.10 + 0.90 * ecotone));
   return { canopy, glade, ecotone, litter, soil };
 }
 
@@ -155,7 +155,7 @@ export function woodlandFloorDetail(
   const ln = sampleBand(LITTER_NOISE.spacing, ...LITTER_NOISE.off);
   const litter = clamp(smoothstep(0.26, 0.72, canopy).mul(ln.mul(0.58).add(0.42)), 0, 1);
   const sn = sampleBand(SOIL_NOISE.spacing, ...SOIL_NOISE.off);
-  const soil = clamp(smoothstep(0.52, 0.78, sn).mul(ecotone.mul(0.70).add(0.30)), 0, 1);
+  const soil = clamp(smoothstep(0.52, 0.78, sn).mul(ecotone.mul(0.90).add(0.10)), 0, 1);
   const suitability = smoothstep(0.436, 0.458, moisture)
     .mul(smoothstep(0.27, 0.34, temperature))
     .mul(smoothstep(1.8, 12, elevation))

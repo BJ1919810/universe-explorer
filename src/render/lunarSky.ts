@@ -15,8 +15,8 @@ export function createLunarSky() {
   const forward = dot(d, parent).max(0).pow(8).mul(strength);
   const horizon = exp(elevation.mul(-18));
   const band = exp(elevation.mul(-4.2));
-  const sky = mix(vec3(0.0012, 0.0015, 0.009), vec3(0.00028, 0.0006, 0.002), forward);
-  const rim = vec3(0.006, 0.016, 0.054).mul(float(0.4).add(forward.mul(1.9)));
+  const sky = mix(vec3(0.0006, 0.0011, 0.0042), vec3(0.00022, 0.0005, 0.0018), forward);
+  const rim = vec3(0.004, 0.018, 0.060).mul(float(0.4).add(forward.mul(1.9)));
   const mat = new MeshBasicNodeMaterial({ side: BackSide, transparent: true, depthWrite: false,
     blending: AdditiveBlending, fog: false });
   mat.colorNode = sky.mul(band.mul(0.65).add(0.35)).add(rim.mul(horizon)).mul(fade);
@@ -27,7 +27,7 @@ export function createLunarSky() {
   // the silhouette legible without painting an outline on the sphere.
   const back = new MeshBasicNodeMaterial({ side:BackSide, transparent:true, depthWrite:false,
     blending:AdditiveBlending, fog:false });
-  back.colorNode = mix(vec3(0.006, 0.002, 0.024), vec3(0.005, 0.005, 0.040), band)
+  back.colorNode = mix(vec3(0.0018, 0.0014, 0.0085), vec3(0.0014, 0.0030, 0.014), band)
     .mul(fade);
   const backdrop = new Mesh(mesh.geometry, back);
   backdrop.renderOrder = -14;

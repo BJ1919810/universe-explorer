@@ -83,22 +83,22 @@ export function createOcean(air: AtmosphereNodes, strength: F, sea: number) {
   const orbitWater = smoothstep(25000, 140000, camAltitude);
   const duskWater = smoothstep(-0.14, 0.04, sunHeight).mul(float(1).sub(smoothstep(0.06, 0.32, sunHeight)));
   // 行星近地动漫天空之镜：白天清澈晴空蔚蓝→深钴蓝天顶；黄昏琥珀粉橘→柔薰衣草紫
-  const dayHorizon = mix(vec3(0.33, 0.67, 0.97), vec3(0.44, 0.68, 0.90), orbitWater);
-  const duskHorizon = mix(vec3(1.12, 0.56, 0.36), vec3(0.76, 0.33, 0.24), orbitWater);
+  const dayHorizon = mix(vec3(0.18, 0.52, 0.88), vec3(0.44, 0.68, 0.90), orbitWater);
+  const duskHorizon = mix(vec3(1.02, 0.66, 0.46), vec3(0.76, 0.40, 0.32), orbitWater);
   const horizon = mix(duskHorizon, dayHorizon, smoothstep(0, 0.32, sunHeight));
-  const dayZenith = mix(vec3(0.065, 0.31, 0.78), vec3(0.06, 0.27, 0.62), orbitWater);
+  const dayZenith = mix(vec3(0.045, 0.24, 0.72), vec3(0.06, 0.27, 0.62), orbitWater);
   const zenith = mix(dayZenith, vec3(0.32, 0.24, 0.56), duskWater.mul(float(1).sub(orbitWater)));
   const sky = mix(horizon, zenith, smoothstep(0, 0.76, dot(reflected, axis)));
   // Above the wave LOD, the unresolved slope distribution broadens the
   // specular lobe. Don't add a second sharp image over the material's glint.
   const distant = smoothstep(900, 80000, distance);
-  // 丝绸金阳波光路 + 柔光晕染，晴日晶莹、黄昏铺开暖金丝带
+  // WP4：收紧宽瓣，转为晶莹细碎星点波光
   const specCos = clamp(dot(reflected, sun), 0, 1);
-  const highlight = specCos.pow(320).mul(4.6).add(specCos.pow(36).mul(0.34)).mul(float(1).sub(distant));
+  const highlight = specCos.pow(560).mul(5.2).add(specCos.pow(96).mul(0.14)).mul(float(1).sub(distant));
 
-  // 近岸清澈祖母绿青碧 → 远海澄澈钴蓝（轨道回归物理深海色）
-  const shallowTint = mix(vec3(0.018, 0.48, 0.59), vec3(0.012, 0.307, 0.39), orbitWater);
-  const deepTint = mix(vec3(0.008, 0.088, 0.225), vec3(0.003, 0.044, 0.145), orbitWater);
+  // 近岸清澈翡翠→远海澄澈湛蓝，去除乳白泛粉浅滩（轨道回归物理深海色）
+  const shallowTint = mix(vec3(0.010, 0.30, 0.38), vec3(0.012, 0.307, 0.39), orbitWater);
+  const deepTint = mix(vec3(0.004, 0.055, 0.18), vec3(0.003, 0.044, 0.145), orbitWater);
   const base = mix(shallowTint, deepTint, smoothstep(0, 24, bedDepth));
   // 水上可见浅滩动态水底焦散光网（0–12 m 浅水 + 120 m 内近景，还原夏日清透海滩波纹）
   const surfA = field(positionWorld.mul(1.15), 0);
@@ -112,38 +112,38 @@ export function createOcean(air: AtmosphereNodes, strength: F, sea: number) {
     .mul(float(1).sub(orbitWater));
   const wash = field(positionWorld, 1);
   const crest = bedDepth.add(wash.x.mul(0.53)).add(wash.y.mul(0.24));
-  const foam = float(1).sub(smoothstep(0.025, 0.19, abs(crest.sub(0.22))))
-    .mul(smoothstep(-0.22, 0.16, wash.z)).mul(float(1).sub(smoothstep(60, 310, distance)));
+  const foam = float(1).sub(smoothstep(0.015, 0.095, abs(crest.sub(0.22))))
+    .mul(smoothstep(-0.22, 0.16, wash.z)).mul(float(1).sub(smoothstep(60, 310, distance))).mul(0.55);
   const airPath = air.transport(ray, distance, strength);
   const beam = mix(vec3(1), directGain(sunHeight, air.rayleigh.mul(air.scaleHeight)), strength)
     .mul(airPath.sunVisibility);
   filterSun(water, beam);
   // Broad cloud reflection. Use local overhead cover as a proxy for
   // diffuse skylight over the wave footprint; keep subtle so water stays clear.
-  const coverLight = float(1).sub(airPath.sunVisibility).mul(0.65).clamp(0, 0.62).mul(smoothstep(0.04, 0.42, sunHeight));
-  const cloudReflTint = mix(vec3(0.86, 0.92, 0.99), vec3(0.98, 0.62, 0.56), duskWater);
+  const coverLight = float(1).sub(airPath.sunVisibility).mul(0.34).clamp(0, 0.34).mul(smoothstep(0.04, 0.42, sunHeight));
+  const cloudReflTint = mix(vec3(0.92, 0.96, 1.0), vec3(0.98, 0.70, 0.58), duskWater);
   const reflectedSky = mix(sky, cloudReflTint, coverLight);
   const glintTint = mix(vec3(1.04, 0.72, 0.42), vec3(1.0, 0.96, 0.84), smoothstep(0.04, 0.34, sunHeight));
   const reflection = reflectedSky.mul(illumination).mul(air.stellarTint)
     .add(glintTint.mul(highlight).mul(beam).mul(air.stellarTint));
-  const baseWithCaustics = base.add(vec3(0.28, 0.68, 0.66).mul(shallowCaustic).mul(0.28));
+  const baseWithCaustics = base.add(vec3(0.28, 0.68, 0.66).mul(shallowCaustic).mul(0.18));
   water.colorNode = mix(baseWithCaustics, vec3(0.94, 0.98, 1.0), foam)
     .mul(float(1).sub(fresnel))
     .mul(mix(float(1), illumination.mul(0.84).add(0.16),
       smoothstep(30000, 190000, camAltitude).mul(strength)));
   const night = vec3(0.0012, 0.0038, 0.008).mul(float(1).sub(illumination))
     .mul(fresnel.add(0.12).add(foam.mul(1.2)));
-  water.emissiveNode = reflection.mul(fresnel).add(vec3(0.12, 0.40, 0.42).mul(shallowCaustic).mul(0.16)).add(night);
+  water.emissiveNode = reflection.mul(fresnel).add(vec3(0.12, 0.40, 0.42).mul(shallowCaustic).mul(0.09)).add(night);
   applyViewPath(water, airPath.transmission, airPath.radiance);
   const obscured = float(1).sub(airPath.transmission.g);
-  water.roughnessNode = mix(float(0.18), obscured.mul(0.17).add(0.395), distant);
+  water.roughnessNode = mix(float(0.065), obscured.mul(0.17).add(0.395), distant);
   water.metalnessNode = float(0);
   water.transparent = true;
   water.depthWrite = false;
   // Shore coverage stays on the wet side of the shared terrain triangles.
   const cover = smoothstep(0, bedDepth.fwidth().max(0.07), bedDepth);
   const path = bedDepth.max(0).div(max(0.18, mu));
-  const opacity = float(1).sub(exp(path.mul(-0.155)).mul(0.80).mul(float(1).sub(fresnel)));
+  const opacity = float(1).sub(exp(path.mul(-0.22)).mul(0.80).mul(float(1).sub(fresnel)));
   water.opacityNode = cover.mul(max(foam, opacity));
 
   // Underwater the local tangent plane is accurate across the visible path.

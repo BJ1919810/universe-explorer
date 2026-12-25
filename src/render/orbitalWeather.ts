@@ -59,13 +59,14 @@ export function orbitalWeather(field: Data3DTexture, q: V) {
   const cell = at(field, q, 145000);
   const wisps = at(field, q, 57000);
   const ridge = float(1).sub(smoothstep(0.015, 0.26, abs(syn.front.r.sub(0.47))));
-  const density = climate.add(streak.g.sub(0.5).mul(0.155))
-    .add(cell.r.sub(0.45).mul(0.12)).add(wisps.g.sub(0.5).mul(0.065));
-  const core = smoothstep(0.427, 0.652, density);
-  const cirrus = ridge.mul(smoothstep(0.35, 0.67, streak.a)).mul(smoothstep(0.35, 0.55, climate));
-  const cover = clamp(core.mul(0.94).add(cirrus.mul(0.65)), 0, 0.97);
+  // WP3-R1：恢复中大尺度气旋丝带结构，仅削减最高频细碎噪点 wisps，告别糊棉团。
+  const density = climate.add(streak.g.sub(0.5).mul(0.125))
+    .add(cell.r.sub(0.45).mul(0.055)).add(wisps.g.sub(0.5).mul(0.014));
+  const core = smoothstep(0.42, 0.64, density);
+  const cirrus = ridge.mul(smoothstep(0.38, 0.70, streak.a)).mul(smoothstep(0.35, 0.55, climate));
+  const cover = clamp(core.mul(0.94).add(cirrus.mul(0.42)), 0, 0.97);
   const crest = smoothstep(0.32, 0.78, cell.g.mul(0.65).add(streak.r.mul(0.35)));
-  const tint = mix(vec3(0.35, 0.54, 0.81), vec3(1.26, 1.36, 1.42),
+  const tint = mix(vec3(0.54, 0.72, 0.92), vec3(1.12, 1.18, 1.24),
     clamp(core.mul(0.55).add(crest.mul(0.35)).add(cirrus.mul(0.35)), 0, 1));
   return { cover, tint };
 }

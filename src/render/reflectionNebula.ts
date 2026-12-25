@@ -93,11 +93,12 @@ export function createReflectionNebula(reversedDepth = true) {
   const gaps = smoothstep(0.28,0.60,n1.r.mul(0.60).add(n2.r.mul(0.23)).add(n3.r.mul(0.17)));
   const edge = smoothstep(0.34,0.72,clouds).mul(gaps.mul(0.85).add(0.15));
   const knotsLight = smoothstep(0.48,0.74,clouds).mul(edge);
-  const diffuse = mix(vec3(0.006,0.019,0.144),vec3(0.072,0.040,0.195),n0.g);
+  // WP5：收敛抢镜紫斑，转向清透深靛星云背景
+  const diffuse = mix(vec3(0.004,0.014,0.092),vec3(0.026,0.024,0.108),n0.g);
   const emission = diffuse.mul(edge.mul(1.4).add(0.12))
-    .add(vec3(0.20,0.105,0.21).mul(knotsLight)).add(vec3(0.005,0.018,0.081).mul(gaps));
+    .add(vec3(0.075,0.055,0.115).mul(knotsLight)).add(vec3(0.004,0.014,0.062).mul(gaps));
   const visibility = fade.mul(contrast);
-  mat.colorNode = emission.mul(envelope).mul(visibility).mul(2.15);
+  mat.colorNode = emission.mul(envelope).mul(visibility).mul(1.45);
   const mesh = new Mesh(geometry,mat);
   mesh.frustumCulled = false;
   mesh.renderOrder = -12;

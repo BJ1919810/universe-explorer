@@ -841,8 +841,8 @@ export class PlanetEcologyLayer {
             handle.release();
             return;
           }
-          // 仅近景 L0/L1 大树与大型海岸地标投射阴影，L2 远树与林下小株免阴影 pass 大幅降 GPU 开销
-          const isCast = rec.lod <= 1 && (TREE_SPECIES.has(rec.id) || LARGE_PROP_SPECIES.has(rec.id));
+          // WP2-R2：开启 L0/L1/L2 大树与大型海岸地标投射阴影（60 m 俯视 V08 落地融入），林下花草小株保持免阴影 pass
+          const isCast = rec.lod <= 2 && (TREE_SPECIES.has(rec.id) || LARGE_PROP_SPECIES.has(rec.id));
           const meshes = handle.resource.batches.map((batch: GlbBatch) => {
             const im = new InstancedMesh(batch.geometry, batch.material, MAX_INSTANCES);
             im.count = 0;
