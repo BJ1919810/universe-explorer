@@ -49,6 +49,13 @@ import {
 } from 'three/webgpu';
 import { createPlanetProxy, disposePlanetProxy, setRingShadow, updatePlanetProxy } from './parentAtmosphere.ts';
 import { computePlanetshine, ZERO_PLANETSHINE } from './planetshine.ts';
+import {
+  NIGHT_PALETTE,
+  computeNightExposureScale,
+  computeNightMoonLightGain,
+  computeSurfaceGalacticGlow,
+  resolveNightMoonLight,
+} from './nightSky.ts';
 import { type BackendReport, createRenderer } from './backend.ts';
 import type { DebugMode } from './terrainMaterial.ts';
 import {
@@ -453,6 +460,7 @@ export class ExplorerApp {
   private pilotWasSuspended = false;
   private pilotSnapTimer: number | null = null;
   private readonly sun: DirectionalLight;
+  private readonly starSunColor = new Color(0xfff3e2);
   private readonly sunShadow: SunShadow;
   private readonly ambient: AmbientLight;
   private readonly skyFill: HemisphereLight;
@@ -1156,8 +1164,11 @@ export class ExplorerApp {
     // of an entire daylight scene. Retain a mild, continuous temperature bias.
     if(star) {
       const warmth=Math.max(0,Math.min(1,(5772-star.kelvin)/2400));
-      this.sun.color.setRGB(1+0.14*warmth,1-0.04*warmth,1-0.26*warmth);
+      this.starSunColor.setRGB(1+0.14*warmth,1-0.04*warmth,1-0.26*warmth);
+    } else {
+      this.starSunColor.setHex(0xfff3e2);
     }
+    this.sun.color.copy(this.starSunColor);
     this.prewarmLocalProxies();
   }
 
@@ -1764,7 +1775,7 @@ export class ExplorerApp {
       this.streamingBodyId = id;
       this.activeRuntime.setActive(true);
       if(region) {
-        const tint=this.sun.color;
+        const tint=this.starSunColor;
         this.atmosphere.stellarTint.value.set(tint.r,tint.g,tint.b);
       }
       this.scatter.setSpinAxis(this.activeRuntime.spinAxis,body.surfaceStyle);
@@ -2544,7 +2555,7 @@ export class ExplorerApp {
       const sunDirFixed = normalize(quatRotate(inverse, sub(sunPos, origin)));
       this.planetaryRings.update(cameraPos, [0, 0, 0], active.radius, sunDirFixed, activeRingSpec, dt, {
         visibilityScale: 1,
-        stellarTint: [this.sun.color.r, this.sun.color.g, this.sun.color.b],
+        stellarTint: [this.starSunColor.r, this.starSunColor.g, this.starSunColor.b],
       });
       ringDrawn = true;
     }
@@ -2559,7 +2570,7 @@ export class ExplorerApp {
       sunDirFixed: Vec3;
     } | null = null;
     const activeParentId = this.resolveParentBody(active)?.id;
-    const starTint: readonly [number, number, number] = [this.sun.color.r, this.sun.color.g, this.sun.color.b];
+    const starTint: readonly [number, number, number] = [this.starSunColor.r, this.starSunColor.g, this.starSunColor.b];
     const terrainReady = active.landable && this.tiles.rootsReady() && this.tiles.renderKeys().length > 0;
     for(const body of this.localBodies) {
       const mesh=this.proxies.get(body.id)!;
@@ -2641,7 +2652,7 @@ export class ExplorerApp {
             renderCenter: bestProxyRing.renderCenter,
             apparentScale: bestProxyRing.apparentScale,
             visibilityScale: show ? 1 : 0,
-            stellarTint: [this.sun.color.r, this.sun.color.g, this.sun.color.b],
+            stellarTint: [this.starSunColor.r, this.starSunColor.g, this.starSunColor.b],
           },
         );
       } else {
@@ -2856,16 +2867,35 @@ export class ExplorerApp {
 
     const eyeDepth = landable ? this.flight.snapshot().water?.eyeDepth ?? 0 : 0;
     const submerged = eyeDepth > 0;
+    const invBodyRot = quatConjugate(frames.fixed.rotationInParent);
+    const moonLight = (landable && body.atmosphere)
+      ? resolveNightMoonLight({
+          bodies: this.localBodies,
+          activeBody: body,
+          activeOrigin: this.system.bodyPositionAt(body.id, this.simTime),
+          activeInvRot: invBodyRot,
+          cameraPos,
+          upDir: feetDir,
+          sunPos: this.system.bodyPositionAt(this.system.star.id, this.simTime),
+          bodyPositionAt: (id) => this.system.bodyPositionAt(id, this.simTime),
+        })
+      : null;
+    const isTemperateAtmo = landable && !!body.atmosphere && (!body.surfaceStyle || body.surfaceStyle === 'temperate');
+    const camAltNow = landable ? initial.groundHeight + initial.altitudeAboveGround : Number.POSITIVE_INFINITY;
+    // 地表夜间太阳落入地平线以下时平滑衰减直射光强，叠加真实日食/母星掩星本影系数
+    const sunVisT = Math.max(0, Math.min(1, (this.sunElevationDeg + 2.5) / 6.5));
+    const sunVisSmooth = sunVisT * sunVisT * (3 - 2 * sunVisT);
+    const nightMoonGain = isTemperateAtmo && moonLight !== null
+      ? computeNightMoonLightGain(camAltNow, this.sunElevationDeg, moonLight.intensity, true)
+      : 0;
+    const useNightMoonlight = nightMoonGain > 0.001 && sunVisSmooth < 0.001 && moonLight !== null;
     // 始终更新太阳方向向量（确保高轨昼夜光照方向精确），同时仅在近地白昼开启 2048² 阴影贴图重绘（避免轨道/水下/黑夜浪费阴影 pass，且不释放贴图以保持 GPU 资源计数稳定）
     const foot = landable
       ? surfacePoint(this.terrain.shape, feetDir, this.flight.snapshot().groundHeight)
       : [0, 0, 0] as Vec3;
     this.sunShadow.update([
       foot[0] - cameraPos[0], foot[1] - cameraPos[1], foot[2] - cameraPos[2],
-    ], sunDir, initial.altitudeAboveGround);
-    // 地表夜间太阳落入地平线以下时平滑衰减直射光强，叠加真实日食/母星掩星本影系数
-    const sunVisT = Math.max(0, Math.min(1, (this.sunElevationDeg + 2.5) / 6.5));
-    const sunVisSmooth = sunVisT * sunVisT * (3 - 2 * sunVisT);
+    ], useNightMoonlight ? moonLight.direction : sunDir, initial.altitudeAboveGround);
     const nearSurfaceAtten = landable ? 1 - Math.max(0, Math.min(1, (initial.altitudeAboveGround - 12000) / 38000)) : 0;
     let eclipseFactor = 1;
     if (this.options.features.sun && this.system.bodies.length > 1) {
@@ -2889,9 +2919,18 @@ export class ExplorerApp {
         this.lastEclipseAnnounced = '';
       }
     }
-    this.sun.intensity = this.options.features.sun
-      ? SUN_IRRADIANCE * (1 - nearSurfaceAtten * (1 - sunVisSmooth)) * eclipseFactor
-      : 0.0;
+    if (useNightMoonlight) {
+      this.sun.intensity = this.options.features.sun ? SUN_IRRADIANCE * nightMoonGain : 0.0;
+      this.sun.color.setRGB(...NIGHT_PALETTE.moonlightDirTint);
+    } else {
+      this.sun.intensity = this.options.features.sun
+        ? SUN_IRRADIANCE * (1 - nearSurfaceAtten * (1 - sunVisSmooth)) * eclipseFactor
+        : 0.0;
+      this.sun.color.copy(this.starSunColor);
+    }
+    const expScale = computeNightExposureScale(camAltNow, this.sunElevationDeg, isTemperateAtmo);
+    this.postProcess.setExposureScale(expScale);
+    this.renderer.toneMappingExposure = 1.25 * expScale;
     if (landable && body.atmosphere) {
       this.atmosphere.sunIntensity.value = body.atmosphere.sunIntensity * eclipseFactor;
     }
@@ -2906,6 +2945,15 @@ export class ExplorerApp {
       ? skyContrast(this.sunElevationDeg,initial.groundHeight+initial.altitudeAboveGround,body.atmosphere.scaleHeight) : 1;
     this.stars.setContrast(this.contrast);
     this.stars.points.visible = this.options.features.stars && !submerged && this.contrast>0;
+    this.stars.setSurfaceGlow?.(
+      computeSurfaceGalacticGlow({
+        altitude: camAltNow,
+        sunElevationDeg: this.sunElevationDeg,
+        contrast: this.contrast,
+        isTemperate: isTemperateAtmo,
+        isLunar: landable && body.surfaceStyle === 'lunar',
+      }),
+    );
     // 天空 / 云层：只有可登陆天体才有
     if (landable) {
       // 地表细节噪声需要相机在固定系中的绝对位置（BUG-012），并同步熔岩/冰面时间
@@ -2942,6 +2990,14 @@ export class ExplorerApp {
       } else if (body.surfaceStyle === 'ice') {
         this.atmosphere.clouds.densityScale.value = 0.18;
         this.atmosphere.clouds.cloudTint.value.setHex(0xcceeff);
+      }
+      const galNormalFixed = normalize(quatRotate(invBodyRot, [0, 1, 0]));
+      const galCoreFixed = normalize(quatRotate(invBodyRot, [-1, 0, 0]));
+      this.atmosphere.galNormal.value.set(...galNormalFixed);
+      this.atmosphere.galCore.value.set(...galCoreFixed);
+      if (moonLight !== null) {
+        this.atmosphere.clouds.moonDir.value.set(...moonLight.direction);
+        this.atmosphere.clouds.moonIntensity.value = moonLight.intensity;
       }
       updateAtmosphere(this.atmosphere, cameraPos, sunDir, this.simTime);
 

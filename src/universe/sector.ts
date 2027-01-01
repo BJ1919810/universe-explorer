@@ -8,7 +8,7 @@ import { G, orbitalPeriod } from './orbits.ts';
 import { companions } from './companions.ts';
 import { createSystem, type SystemFrames, type SystemModel } from './system.ts';
 import type { World } from './world.ts';
-import { CURATED_ALIEN_PRESETS, MOONLIT_RIDGE, type CameraPreset } from './presets.ts';
+import { CURATED_ALIEN_PRESETS, MOONLIT_RIDGE, STARLIT_COVE, type CameraPreset } from './presets.ts';
 import { clusterPoint, clusterDelta, moveCluster, clusterHostAt, REGION_LY, starId, type ClusterPoint } from './cluster.ts';
 import { clusterCoreStar, clusterNearby, clusterStarDelta, clusterStarPoint, clusterStarLocal, diskPoint, diskVector, isClusterStar, resolveClusterStar } from './clusterStars.ts';
 import { ClusterRuntime } from './clusterRuntime.ts';
@@ -500,7 +500,7 @@ export function sectorWorld(seed=42, cell:Vec3=[0,0,0],atlas:Int32Array=new Int3
   const regions=new Map<string,{url:string;base:readonly import('../planet/raster.ts').RasterGrid[]}>();
   if(overrides?.homeWorld) for(const [k,v] of overrides.homeWorld.regions) regions.set(k,v);
   if(overrides?.solarWorld) for(const [k,v] of overrides.solarWorld.regions) regions.set(k,v);
-  const alienPicks = seed === 42 ? [MOONLIT_RIDGE, ...CURATED_ALIEN_PRESETS] : [];
+  const alienPicks = seed === 42 ? [MOONLIT_RIDGE, STARLIT_COVE, ...CURATED_ALIEN_PRESETS] : [];
   const presets=(homeOverride||solarOverride)
     ? [...(overrides?.homeWorld?.presets ?? []),...(overrides?.solarWorld?.presets ?? []),...alienPicks]
     : [active.model,pinned.model].map((m,i):CameraPreset=>({

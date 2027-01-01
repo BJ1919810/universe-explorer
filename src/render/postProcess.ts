@@ -34,6 +34,7 @@ import {
   vec4,
 } from 'three/tsl';
 import { bloom } from 'three/addons/tsl/display/BloomNode.js';
+import type UniformNode from 'three/src/nodes/core/UniformNode.js';
 
 export interface PostProcessConfig {
   readonly threshold: number;
@@ -98,6 +99,7 @@ export class PostProcessPipeline {
   private readonly pipeline?: PostProcessing;
   private readonly scenePass?: ReturnType<typeof pass>;
   private readonly bloomNode?: ReturnType<typeof bloom>;
+  private readonly exposureU: UniformNode<'float'>;
   private requested = true;
   private bypassReason = '';
   private disposed = false;
@@ -116,6 +118,7 @@ export class PostProcessPipeline {
     this.backend = backend;
     this.config = { ...DEFAULT_POST_CONFIG, ...config };
     const exposure = uniform(this.config.exposure);
+    this.exposureU = exposure;
 
     try {
       const pipeline = new PostProcessing(renderer);
@@ -175,6 +178,12 @@ export class PostProcessPipeline {
 
   setEnabled(enabled: boolean): void {
     this.requested = enabled;
+  }
+
+  setExposureScale(scale: number): void {
+    if (this.disposed) return;
+    const clamped = Number.isFinite(scale) ? Math.max(0.5, Math.min(2.0, scale)) : 1;
+    this.exposureU.value = this.config.exposure * clamped;
   }
 
   setSize(width: number, height: number): void {

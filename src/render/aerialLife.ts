@@ -209,7 +209,8 @@ export class AerialLifeLayer {
     for (const slot of this.slots.values()) {
       const s = slot.spec;
       const nightOnlyBlocked = s.species === 'firefly' && sunElevationDeg >= 8;
-      if (altitudeAboveGround > s.maxAgl || nightOnlyBlocked) {
+      const dayOnlyBlocked = s.species !== 'firefly' && sunElevationDeg <= -6;
+      if (altitudeAboveGround > s.maxAgl || nightOnlyBlocked || dayOnlyBlocked) {
         slot.visible = false;
         if (slot.instance !== null) slot.instance.root.visible = false;
         continue;

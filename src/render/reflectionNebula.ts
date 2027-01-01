@@ -94,11 +94,11 @@ export function createReflectionNebula(reversedDepth = true) {
   const edge = smoothstep(0.34,0.72,clouds).mul(gaps.mul(0.85).add(0.15));
   const knotsLight = smoothstep(0.48,0.74,clouds).mul(edge);
   // WP5：收敛抢镜紫斑，转向清透深靛星云背景
-  const diffuse = mix(vec3(0.004,0.014,0.092),vec3(0.026,0.024,0.108),n0.g);
+  const diffuse = mix(vec3(0.010, 0.036, 0.118), vec3(0.058, 0.032, 0.122), n0.g);
   const emission = diffuse.mul(edge.mul(1.4).add(0.12))
-    .add(vec3(0.075,0.055,0.115).mul(knotsLight)).add(vec3(0.004,0.014,0.062).mul(gaps));
+    .add(vec3(0.115, 0.088, 0.168).mul(knotsLight)).add(vec3(0.004,0.014,0.062).mul(gaps));
   const visibility = fade.mul(contrast);
-  mat.colorNode = emission.mul(envelope).mul(visibility).mul(1.45);
+  mat.colorNode = emission.mul(envelope).mul(visibility).mul(1.50);
   const mesh = new Mesh(geometry,mat);
   mesh.frustumCulled = false;
   mesh.renderOrder = -12;
@@ -132,7 +132,7 @@ export function createReflectionNebula(reversedDepth = true) {
   const streak = exp(abs(q.y).mul(-92)).mul(exp(abs(q.x).mul(-2.8))).mul(0.09);
   const bloom = exp(r2.mul(-5.8)).mul(0.098).add(exp(r2.mul(-41)).mul(0.34)).add(streak);
   const source = blue.mul(bloom).add(vec3(1.4, 1.74, 2.1).mul(exp(r2.mul(-218))));
-  const faint = mix(vec3(0.52, 0.75, 1), vec3(1, 0.80, 0.61), energy.y).mul(pin);
+  const faint = mix(vec3(0.62, 0.84, 1.12), vec3(1.05, 0.88, 0.60), energy.y).mul(pin);
   const blend = smoothstep(370, 960, range).mul(float(1).sub(smoothstep(3100, 5800, range)));
   psf.colorNode = mix(faint, source, energy.z).mul(energy.x).mul(envelopePSF).mul(blend).mul(contrast);
   const association = new Mesh(dust, psf);

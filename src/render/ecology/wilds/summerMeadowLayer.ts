@@ -61,6 +61,7 @@ interface HeroFlower {
   readonly key: string;
   readonly placement: FlowerPlacement;
   readonly instance: SkinnedInstance;
+  readonly ownedMaterials: MeshStandardNodeMaterial[];
 }
 
 interface StaticFlowerLayer {
@@ -158,6 +159,7 @@ export class SummerMeadowLayer {
   private readonly loadingSkinned = new Set<string>();
   private readonly loadingStatic = new Set<string>();
   private readonly heroFlowers = new Map<string, HeroFlower>();
+  private readonly hookedHeroMaterials = new WeakSet<MeshStandardNodeMaterial>();
   private placements: FlowerPlacement[] = [];
   private heroCandidates: FlowerPlacement[] = [];
   private staticGrouped = new Map<string, FlowerPlacement[]>();
@@ -316,7 +318,10 @@ export class SummerMeadowLayer {
 
     candidates.sort((a, b) => a.dist - b.dist);
     this.placements = candidates.slice(0, maxTotal).map((c) => c.item);
-    for (const hero of this.heroFlowers.values()) hero.instance.dispose();
+    for (const hero of this.heroFlowers.values()) {
+      hero.instance.dispose();
+      for (const mat of hero.ownedMaterials) mat.dispose();
+    }
     this.heroFlowers.clear();
 
     const heroCandidates: FlowerPlacement[] = [];
@@ -374,6 +379,23 @@ export class SummerMeadowLayer {
       const handle = this.skinnedHandles.get(primary) ?? this.skinnedHandles.get(fallback);
       if (handle === undefined) continue;
       const inst = new SkinnedInstance(handle.resource, p.phase, 1);
+      const ownedMaterials: MeshStandardNodeMaterial[] = [];
+      if (this.onMaterial !== undefined) {
+        inst.root.traverse((obj) => {
+          const mesh = obj as unknown as { isMesh?: boolean; material?: Material | Material[] };
+          if (mesh.isMesh !== true || !mesh.material) return;
+          const converted = convertMaterialSlot(mesh.material);
+          ownedMaterials.push(...converted.owned);
+          mesh.material = converted.material;
+          const matList = Array.isArray(converted.material) ? converted.material : [converted.material];
+          for (const m of matList) {
+            if (!this.hookedHeroMaterials.has(m)) {
+              this.hookedHeroMaterials.add(m);
+              this.onMaterial?.(m);
+            }
+          }
+        });
+      }
       inst.root.scale.setScalar(p.scale);
       inst.root.position.set(
         p.worldPos[0] - anchor[0] - p.normal[0] * FLOWER_SINK,
@@ -383,7 +405,7 @@ export class SummerMeadowLayer {
       orientVerticalY(p.normal, p.yaw, this.tmpQuat);
       inst.root.quaternion.copy(this.tmpQuat);
       this.root.add(inst.root);
-      this.heroFlowers.set(p.uid, { uid: p.uid, key: handle.key, placement: p, instance: inst });
+      this.heroFlowers.set(p.uid, { uid: p.uid, key: handle.key, placement: p, instance: inst, ownedMaterials });
     }
 
     for (const hero of this.heroFlowers.values()) {
@@ -516,7 +538,10 @@ export class SummerMeadowLayer {
 
   reset(): void {
     this.generation++;
-    for (const hero of this.heroFlowers.values()) hero.instance.dispose();
+    for (const hero of this.heroFlowers.values()) {
+      hero.instance.dispose();
+      for (const mat of hero.ownedMaterials) mat.dispose();
+    }
     this.heroFlowers.clear();
     for (const handle of this.skinnedHandles.values()) handle.release();
     this.skinnedHandles.clear();

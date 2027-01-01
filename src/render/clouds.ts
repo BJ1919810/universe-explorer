@@ -6,10 +6,12 @@
 import { Color, Data3DTexture, LinearFilter, RGBAFormat, RepeatWrapping, Vector3 } from 'three/webgpu';
 import {
   Fn, If, Loop, Break, abs, clamp, cross, dot, exp, float, fract, int, length, max, min, mix, normalize,
-  screenCoordinate, smoothstep, texture3D, renderGroup, uniform, vec2, vec3, vec4,
+  pow, screenCoordinate, smoothstep, texture3D, renderGroup, uniform, vec2, vec3, vec4,
 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import { macroWeatherField, macroWeatherSynoptic, orbitalWeather, type MacroSynoptic } from './orbitalWeather.ts';
+import { createHorizonImpastoClouds } from './impastoClouds.ts';
+import { NIGHT_PALETTE } from './nightSky.ts';
 import { mulberry32 } from '../core/hash.ts';
 import type { BodyShape } from '../planet/shape.ts';
 
@@ -184,6 +186,8 @@ export function createCloudVolume(shape: BodyShape | undefined, atmosphereHeight
   const field = createCumulusTexture();
   const enabled = uniform(0).setGroup(renderGroup);
   const spinAxis = uniform(new Vector3(0, 1, 0)).setGroup(renderGroup);
+  const moonDir = uniform(new Vector3(0, 1, 0)).setGroup(renderGroup);
+  const moonIntensity = uniform(0).setGroup(renderGroup);
   // wind = (cos(windAngle), sin(windAngle), microConvectMeters)：沿 spinAxis 刚体球面切向旋转，零径向穿膜
   const wind = uniform(new Vector3(1, 0, 0)).setGroup(renderGroup);
   const ratio = shape?.kind === 'oblate' ? shape.a / shape.b : 1;
@@ -221,7 +225,7 @@ export function createCloudVolume(shape: BodyShape | undefined, atmosphereHeight
    *  - 宏观包络 `orbitTex(145 km) + orbitSub(52 km)` 在所有高度保持锚定；
    *  - 近景（1 - orbit）以 `27.4 km` 积云塔与 `6.3 km` 花椰菜侧瓣在原位雕刻立体层次，零变形搬家。
    */
-  const sampleCloud = (q: V, h: F, detail: F, orbit: F, cov: F, footprint: F) => {
+  const sampleCloud = (q: V, h: F, detail: F, orbit: F, cov: F, footprint: F, nightLift: F) => {
     const towerTop = mix(float(0.36), float(0.98), smoothstep(0.05, 0.85, cov));
     const hNorm = clamp(h.sub(base).div(max(1, float(deckThickness).mul(towerTop))), 0, 1);
 
@@ -242,12 +246,12 @@ export function createCloudVolume(shape: BodyShape | undefined, atmosphereHeight
 
     const anvilTaper = mix(float(0.84), float(1.16), hNorm);
     const shapeSignal = baseShape.mul(heightEnv);
-    const threshold = float(1).sub(cov.mul(0.95)).mul(anvilTaper).mul(mix(float(0.36), float(0.34), orbit));
+    const threshold = float(1).sub(cov.mul(0.95)).mul(anvilTaper).mul(mix(float(0.36), float(0.34), orbit)).add(nightLift.mul(0.09));
     // A distant ray may cross a whole billow in one interval. Filter the
     // boundary before extinction, so adjacent rays cannot resolve slices.
     // WP3：收紧云体密度边界，雕塑饱满挺拔的手绘感积云轮廓。
-    const softness = mix(float(0.18), float(0.24), orbit);
-    const blur = footprint.mul(0.092);
+    const softness = mix(float(0.18), float(0.24), orbit).add(nightLift.mul(0.11));
+    const blur = footprint.mul(mix(float(0.092), float(0.165), nightLift));
     const coarse = smoothstep(threshold.sub(blur), threshold.add(softness).add(blur), shapeSignal).toVar();
 
     // 近景 3D 花椰菜球瓣雕刻（仅当 detail > 0.02 时执行纹理采样，轨道零额外开销；仅加极微弱内部热对流不改变云团位置）
@@ -310,7 +314,7 @@ export function createCloudVolume(shape: BodyShape | undefined, atmosphereHeight
     return shade;
   });
 
-  const trace = Fn(([o, d, sun, r, limit, entry, stellarTint, skip]: readonly [V, V, V, F, F, F, V, F]) => {
+  const trace = Fn(([o, d, sun, r, limit, entry, stellarTint, skip, paintedSky]: readonly [V, V, V, F, F, F, V, F, F]) => {
     const sum = vec3(0).toVar();
     const transmission = float(1).toVar();
     const mask = float(0).toVar();
@@ -326,7 +330,9 @@ export function createCloudVolume(shape: BodyShape | undefined, atmosphereHeight
     const altitude = length(p).sub(r);
     const orbit = smoothstep(14000, 140000, altitude);
     const distant = smoothstep(85000, 210000, altitude);
-    const horizon = mix(float(96000), float(540000), orbit);
+    const farBlend = smoothstep(5000, 22000, altitude);
+    const painted = paintedSky.mul(float(1).sub(smoothstep(4500, 13500, altitude)));
+    const horizon = mix(mix(float(38000), float(34000), painted), mix(float(96000), float(540000), orbit), farBlend);
     const end = min(min(limit, closest.add(outer)), entry.add(horizon));
     const gapStart = max(begin, closest.sub(inner)), gapEnd = min(end, closest.add(inner));
     const gap = max(0, gapEnd.sub(gapStart));
@@ -354,6 +360,9 @@ export function createCloudVolume(shape: BodyShape | undefined, atmosphereHeight
       farLight.assign(weather.tint.mul(tint).mul(cloudTint).mul(stellarTint).mul(lit)
         .add(vec3(0.001, 0.002, 0.006)).mul(farMask));
     });
+    // Retain the local deck while flying through it, and clear the low sky
+    // for the painted banks. Fade premultiplied light and opacity together.
+    const handoff = painted.mul(float(1).sub(smoothstep(.39, .61, abs(dot(normalize(p), d)))));
     If(active.and(distant.lessThan(1)), () => {
       // Fewer samples on short paths through the deck. Never march beyond
       // the clipped exit when the adaptive count has a fractional part.
@@ -363,6 +372,7 @@ export function createCloudVolume(shape: BodyShape | undefined, atmosphereHeight
       // Two skewed lattices break up diagonal hatching at soft cloud
       // boundaries, without adding time-dependent noise while flying.
       const coord = screenCoordinate.xy;
+      const pureIgn = fract(float(52.9829189).mul(fract(dot(coord, vec2(0.06711056, 0.00583715)))));
       const ign = fract(float(52.9829189).mul(fract(dot(coord, vec2(0.06711056, 0.00583715))))
         .add(fract(dot(coord, vec2(-0.0517, 0.1131))).mul(0.36))).toVar();
       const detailBase = float(1).sub(smoothstep(34000, 130000, begin)).mul(float(1).sub(orbit));
@@ -373,6 +383,7 @@ export function createCloudVolume(shape: BodyShape | undefined, atmosphereHeight
       const qOrigin = advect(p).toVar();
       const qRay = advect(v).toVar();
       const qLight = advect(lightDir).mul(lightBase).toVar();
+
       // Pre-evaluate synoptic weather system (4250 km + 2350 km front) ONCE per ray.
       const tMid = begin.add(min(span, gapStart.sub(begin)).mul(0.48));
       const qMid = advect(normalize(p.add(v.mul(tMid))).mul(r));
@@ -383,6 +394,7 @@ export function createCloudVolume(shape: BodyShape | undefined, atmosphereHeight
       const phaseGain = clamp(phase, 0.74, 2.45);
       // 凝实消光系数，近看呈厚重立体云堡并与轨道云团体量一致
       const sigma = mix(float(0.0038), float(0.0024), orbit);
+      const nightLift = float(1).sub(smoothstep(-0.14, 0.04, dot(normalize(p), sun))).mul(float(1).sub(orbit));
 
       Loop({ start: 0, end: totalSteps }, ({ i }) => {
         If(transmission.lessThanEqual(0.012), () => { Break(); });
@@ -396,7 +408,9 @@ export function createCloudVolume(shape: BodyShape | undefined, atmosphereHeight
         // Decorrelate consecutive strata. One shared offset for the entire
         // ray caused horizontal bands as the shell intersection moved.
         const jitter = fract(ign.add(float(i).mul(0.61803399)));
-        const local = mix(s0, s1, jitter.mul(0.48).add(0.26));
+        const dayLocal = mix(s0, s1, jitter.mul(0.48).add(0.26));
+        const nightLocal = mix(s0, s1, pureIgn);
+        const local = mix(dayLocal, nightLocal, nightLift);
         const ray = begin.add(local);
         const t = ray.add(ray.greaterThanEqual(gapStart).select(gap, float(0)));
         const point = p.add(v.mul(t));
@@ -408,26 +422,32 @@ export function createCloudVolume(shape: BodyShape | undefined, atmosphereHeight
         If(cov.greaterThan(0.015), () => {
           const footprint = smoothstep(350, 1800, dt);
           const resolved = detailBase.mul(float(1).sub(footprint));
-          const rho = sampleCloud(qPoint, h, resolved, orbit, cov, footprint).toVar();
+          const rho = sampleCloud(qPoint, h, resolved, orbit, cov, footprint, nightLift).toVar();
           If(rho.greaterThan(0.005), () => {
-            // 3 步渐进向日自阴影（近凹槽 + 中侧壁 + 深云核）
-            const p1 = point.add(lightDir.mul(lightBase.mul(0.32)));
-            const p2 = point.add(lightDir.mul(lightBase.mul(0.95)));
-            const p3 = point.add(lightDir.mul(lightBase.mul(2.35)));
-            const d1 = sampleLightDensity(qPoint.add(qLight.mul(0.32)), length(p1).sub(r), orbit, cov);
-            const d2 = sampleLightDensity(qPoint.add(qLight.mul(0.95)), length(p2).sub(r), orbit, cov);
-            const d3 = sampleLightDensity(qPoint.add(qLight.mul(2.35)), length(p3).sub(r), orbit, cov);
-            const tauSun = d1.mul(0.65).add(d2.mul(1.15)).add(d3.mul(1.65));
-
             const heightFrac = clamp(h.sub(base).div(deckThickness), 0, 1);
-            // 强化顶亮底暗 3D 体积对比：云顶暖白透亮、云腰/云腹呈清晰天蓝或暮光柔紫影
-            const beer = exp(tauSun.mul(-2.30));
-            const multiScatter = exp(tauSun.mul(-0.50)).mul(0.32);
-            const powder = mix(float(1), float(1).sub(beer.mul(0.34)), float(1).sub(orbit.mul(0.5)));
-            const heightLift = mix(float(0.42), float(1.24), smoothstep(0.0, 0.82, heightFrac));
-            const sunlight = max(beer, multiScatter).mul(powder).mul(heightLift);
-
             const mu = dot(normalize(point), sun);
+            const dip = max(0, h.mul(2).div(r)).sqrt();
+            const direct = smoothstep(-0.025, 0.19, mu.add(dip));
+            const sunlight = float(0).toVar();
+            If(direct.greaterThan(0.001), () => {
+              // 3 步渐进向日自阴影（近凹槽 + 中侧壁 + 深云核）
+              const p1 = point.add(lightDir.mul(lightBase.mul(0.32)));
+              const p2 = point.add(lightDir.mul(lightBase.mul(0.95)));
+              const p3 = point.add(lightDir.mul(lightBase.mul(2.35)));
+              const d1 = sampleLightDensity(qPoint.add(qLight.mul(0.32)), length(p1).sub(r), orbit, cov);
+              const d2 = sampleLightDensity(qPoint.add(qLight.mul(0.95)), length(p2).sub(r), orbit, cov);
+              const d3 = sampleLightDensity(qPoint.add(qLight.mul(2.35)), length(p3).sub(r), orbit, cov);
+              const tauSun = d1.mul(0.65).add(d2.mul(1.15)).add(d3.mul(1.65));
+
+              // 强化顶亮底暗 3D 体积对比：云顶暖白透亮、云腰/云腹呈清晰天蓝或暮光柔紫影
+              const beer = exp(tauSun.mul(-2.30));
+              const multiScatter = exp(tauSun.mul(-0.50)).mul(0.32);
+              const powder = mix(float(1), float(1).sub(beer.mul(0.34)), float(1).sub(orbit.mul(0.5)));
+              const heightLift = mix(float(0.42), float(1.24), smoothstep(0.0, 0.82, heightFrac));
+              sunlight.assign(max(beer, multiScatter).mul(powder).mul(heightLift));
+            });
+
+
             const dusk = smoothstep(-0.14, 0.04, mu).mul(float(1).sub(smoothstep(0.06, 0.30, mu)));
             // 云顶清透奶油白、云腰/云腹淡粉蓝，彻底去灰泥底
             const dayTop = mix(vec3(0.62, 0.80, 1.02), vec3(0.22, 0.36, 0.60), orbit);
@@ -437,25 +457,34 @@ export function createCloudVolume(shape: BodyShape | undefined, atmosphereHeight
             const ambTop = mix(dayTop, duskTop, dusk.mul(float(1).sub(orbit)));
             const ambBot = mix(dayBot, duskBot, dusk.mul(float(1).sub(orbit)));
             const ambient = mix(ambBot, ambTop, heightFrac);
-
-            const dip = max(0, h.mul(2).div(r)).sqrt();
-            const direct = smoothstep(-0.025, 0.19, mu.add(dip));
             const diffuse = smoothstep(-0.17, 0.32, mu);
             const sunTint = mix(vec3(1.34, 0.66, 0.26), vec3(1.16, 1.14, 1.08), smoothstep(0.02, 0.28, mu));
-            // 夜间薄纱月光柔蓝调，避免深黑墨斑遮挡夜空银河与繁星
-            const nightCloud = mix(vec3(0.014, 0.024, 0.046), vec3(0.032, 0.052, 0.092), heightFrac);
+            const moonCos = dot(d, moonDir);
+            const moonPhase = clamp(hgPhase(moonCos, 0.64).mul(4 * Math.PI), 0.55, 2.6);
+            const topEdge = smoothstep(0.16, 0.88, heightFrac);
+            const topPow = pow(topEdge, float(1.7));
+            const rimSoft = float(1).sub(smoothstep(0.20, 0.76, rho)).mul(0.62).add(0.38);
+            const moonScale = float(0.42).add(moonIntensity.mul(0.58));
+            const nightBelly = vec3(...NIGHT_PALETTE.cloudShadow);
+            const nightMid = vec3(...NIGHT_PALETTE.cloudMid);
+            const nightRim = vec3(...NIGHT_PALETTE.cloudRim);
+            const nightCloud = mix(nightBelly, nightMid, topEdge)
+              .add(nightRim.mul(topPow.mul(0.75).add(0.25)).mul(rimSoft).mul(moonPhase).mul(moonScale));
+            const cloudLightTint = mix(stellarTint, vec3(1), nightLift.mul(0.85));
             const lit = mix(nightCloud, ambient, diffuse)
               .add(sunTint.mul(sunlight).mul(phaseGain).mul(1.92).mul(direct))
               .mul(cloudTint)
-              .mul(stellarTint);
+              .mul(cloudLightTint);
 
             const path = max(0, t.sub(entry));
+            const fadeStart = mix(float(0.46), float(0.68), farBlend);
             const air = exp(path.div(mix(float(-72000), float(-520000), orbit)))
-              .mul(float(1).sub(smoothstep(0.68, 1.0, path.div(horizon))));
+              .mul(float(1).sub(smoothstep(fadeStart, 1.0, path.div(horizon))));
 
-            const nightSoft = mix(mix(float(0.28), float(1.0), smoothstep(-0.14, 0.03, mu)), float(1.0), orbit);
+            const nightSoft = mix(mix(float(0.62), float(1.0), smoothstep(-0.14, 0.03, mu)), float(1.0), orbit);
             const opacity = float(1).sub(exp(rho.mul(densityScale).mul(dt).mul(sigma.negate()).mul(nightSoft)));
-            const weight = transmission.mul(opacity).mul(air).toVar();
+            const visibility = float(1).sub(handoff.mul(smoothstep(250, 2200, path)));
+            const weight = transmission.mul(opacity).mul(air).mul(visibility).toVar();
             sum.addAssign(lit.mul(weight));
             mask.addAssign(weight);
             transmission.mulAssign(float(1).sub(opacity));
@@ -467,5 +496,10 @@ export function createCloudVolume(shape: BodyShape | undefined, atmosphereHeight
     return vec4(mix(sum, farLight, distant), float(1).sub(mix(mask, farMask, distant)));
   });
 
-  return { trace, shadow, shadowMasked, metricY, shadowHeight, shadowOrbit, densityScale, cloudTint, enabled, spinAxis, wind, dispose: () => field.dispose() };
+  const impasto = createHorizonImpastoClouds({ spinAxis, advect, metric, enabled, moonDir, moonIntensity, densityScale, cloudTint });
+  return {
+    trace, impasto: impasto.sample, shadow, shadowMasked, metricY, shadowHeight, shadowOrbit,
+    densityScale, cloudTint, enabled, spinAxis, moonDir, moonIntensity, wind,
+    dispose: () => { impasto.dispose(); field.dispose(); },
+  };
 }

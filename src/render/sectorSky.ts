@@ -62,6 +62,7 @@ function createDisk(region: StellarNeighborhood, plane: PlaneGeometry, reversedD
     }
   });
   const sector = uniform(new Vector3()), local = uniform(new Vector3()), contrast = uniform(1);
+  const surfaceGlow = uniform(0);
   const delta = attribute('sectorBlock', 'vec3').sub(sector).mul(1024)
     .add(attribute('sectorOffset', 'vec3').sub(local));
   const dist = length(delta);
@@ -74,14 +75,11 @@ function createDisk(region: StellarNeighborhood, plane: PlaneGeometry, reversedD
   setSkyDepth(material, reversedDepth);
   const r2 = length(uv().sub(0.5)).mul(2).pow(2);
   // Sharp stellar pinpoint core + tight halo; minimal distant haze so spiral galaxies stay structured, never sticker-blurry.
-  const core = exp(r2.mul(-200)).mul(0.38);
-  const tightHalo = exp(r2.mul(-16)).mul(0.011);
+  const core = exp(r2.mul(-260)).mul(float(0.42).add(surfaceGlow.mul(0.04)));
+  const tightHalo = exp(r2.mul(-20)).mul(0.012);
   const haze = exp(r2.mul(-8.5)).mul(0.0045).mul(distant);
   const flux = float(1.75).div(float(1).add(dist.div(28000).pow(2)));
-  const raw = attribute('sectorTint', 'vec3')
-    .mul(core.add(tightHalo).mul(flux).add(haze.div(float(1).add(dist.div(420000).pow(2)))))
-    .mul(contrast)
-    .mul(smoothstep(SKY_RANGE, 115, dist));
+  const raw = attribute('sectorTint', 'vec3').mul(core.add(tightHalo).mul(flux).add(haze.div(float(1).add(dist.div(420000).pow(2))))).mul(contrast).mul(smoothstep(SKY_RANGE, 115, dist));
   // Inline HDR shoulder prevents white cotton-ball clipping at dense galactic cores.
   material.colorNode = raw.div(raw.mul(0.45).add(1));
   material.transparent = true;
@@ -94,6 +92,7 @@ function createDisk(region: StellarNeighborhood, plane: PlaneGeometry, reversedD
   return {
     disk,
     contrast,
+    surfaceGlow,
     bytes: count * 36,
     update([x, y, z]: Vec3) {
       sector.value.set(Math.floor(x / 1024), Math.floor(y / 1024), Math.floor(z / 1024));
@@ -131,7 +130,7 @@ export function createSectorSky(region: StellarNeighborhood, reversedDepth = tru
   // remains compact even for a nearby unresolved primary.
   const flux = energy.x.mul(240).div(range.mul(range).max(0.000001));
   const intensity = flux.div(flux.add(1)).mul(1.52);
-  const bright = smoothstep(0.62, 1.28, intensity);
+  const bright = smoothstep(0.55, 1.22, intensity);
   const peak = smoothstep(0.42, 1.62, flux);
   const size = intensity.mul(1.65).add(3.25).add(bright.mul(2.6)).add(peak.mul(6.8))
     .mul(viewportSize.y.div(1080).clamp(0.61, 1.55));
@@ -141,11 +140,11 @@ export function createSectorSky(region: StellarNeighborhood, reversedDepth = tru
 
   const q = uv().sub(0.5).mul(2);
   const r = length(q);
-  const core = exp(r.mul(r).mul(-27)).mul(1.60).add(exp(r.mul(-4.7)).mul(0.20));
+  const core = exp(r.mul(r).mul(-34)).mul(1.72).add(exp(r.mul(-5.4)).mul(0.17));
   // 亮星专属的锐利十字衍射星芒与轻微横向电影感拉丝光晕
-  const spikeH = exp(abs(q.y).mul(-17)).mul(exp(abs(q.x).mul(-2.3)));
-  const spikeV = exp(abs(q.x).mul(-19)).mul(exp(abs(q.y).mul(-3.9)));
-  const spikes = spikeH.mul(0.16).add(spikeV.mul(0.085)).mul(bright);
+  const spikeH = exp(abs(q.y).mul(-24)).mul(exp(abs(q.x).mul(-2.6)));
+  const spikeV = exp(abs(q.x).mul(-24)).mul(exp(abs(q.y).mul(-2.8)));
+  const spikes = spikeH.mul(0.20).add(spikeV.mul(0.14)).mul(bright);
   const light = core.add(spikes).add(peak.mul(0.052).mul(exp(r.mul(r).mul(-4))));
 
   const fade = float(1).sub(smoothstep(SKY_RANGE - 6, SKY_RANGE, range)).mul(smoothstep(0.0006, 0.001, range));
@@ -178,6 +177,9 @@ export function createSectorSky(region: StellarNeighborhood, reversedDepth = tru
       nebula.contrast.value = factor;
       cluster.setContrast(factor);
     },
+    setSurfaceGlow(factor: number) {
+      galaxy.surfaceGlow.value = factor;
+    },
     points,
     setObserver(position, dt = 0) {
       if (disposed) return;
@@ -195,7 +197,11 @@ export function createSectorSky(region: StellarNeighborhood, reversedDepth = tru
           const { star, position: p } = loaded[i]!;
           coords.setXYZ(i, p[0], p[1], p[2]);
           color.setHex(star.tint).multiplyScalar(0.4 + 0.8 * (star.mass / 1.9885e30) ** 2);
-          colors.setXYZ(i, color.r, color.g, color.b);
+          const lum = color.r * 0.2126 + color.g * 0.7152 + color.b * 0.0722;
+          const sr = Math.max(0, lum + (color.r - lum) * 1.18);
+          const sg = Math.max(0, lum + (color.g - lum) * 1.18);
+          const sb = Math.max(0, lum + (color.b - lum) * 1.18);
+          colors.setXYZ(i, sr, sg, sb);
         }
         coords.needsUpdate = colors.needsUpdate = true;
       }

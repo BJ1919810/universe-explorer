@@ -16,7 +16,8 @@ export function createLunarSky() {
   const horizon = exp(elevation.mul(-18));
   const band = exp(elevation.mul(-4.2));
   const sky = mix(vec3(0.0006, 0.0011, 0.0042), vec3(0.00022, 0.0005, 0.0018), forward);
-  const rim = vec3(0.004, 0.018, 0.060).mul(float(0.4).add(forward.mul(1.9)));
+  const rim = mix(vec3(0.004, 0.018, 0.060), vec3(0.012, 0.020, 0.072), forward)
+    .mul(float(0.4).add(forward.mul(1.9)));
   const mat = new MeshBasicNodeMaterial({ side: BackSide, transparent: true, depthWrite: false,
     blending: AdditiveBlending, fog: false });
   mat.colorNode = sky.mul(band.mul(0.65).add(0.35)).add(rim.mul(horizon)).mul(fade);

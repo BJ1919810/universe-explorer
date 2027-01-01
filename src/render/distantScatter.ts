@@ -239,7 +239,7 @@ function build(p: Patch, edge: number, ground: ScatterGround, basis: ReturnType<
       const gUp = faceParamToDir(p.face, (gx * 2) / edge - 1, (gy * 2) / edge - 1);
       const gScale = 0.72 + Math.min(1, count / 6) * 0.46;
       const gHeight = (9 + variation * 4) * gScale;
-      const gWidth = gHeight * (0.95 + Math.min(0.55, count * 0.08));
+      const gWidth = gHeight * (1.25 + Math.min(0.65, count * 0.10));
       plants.push({
         position: gs.position,
         dir: gUp,
@@ -304,15 +304,19 @@ function build(p: Patch, edge: number, ground: ScatterGround, basis: ReturnType<
     }
 
     const rock = cell.rock;
-    if (!rock && cell.habitat >= 0.15 + 0.85 * woodlandForestDetail(up, rPlanet).canopy) {
-      continue;
+    if (!rock) {
+      const canopy = woodlandForestDetail(up, rPlanet).canopy;
+      const tClust = Math.max(0, Math.min(1, (canopy - 0.24) / 0.36));
+      const smoothClust = tClust * tClust * (3 - 2 * tClust);
+      const clusterProb = canopy < 0.24 ? 0.0 : 0.03 + 0.97 * smoothClust;
+      if (cell.habitat >= clusterProb) continue;
     }
     const size = cell.rockSize;
     const height = rock
       ? (ground.barren ? size * (0.32 + cell.density * 0.52) : size * (0.42 + cell.density * 0.36))
       : cell.height * (0.9 + variation * 0.2);
-    // Align crown proportions with scatter.ts near trees (0.62 vs 0.56).
-    const width = rock ? size * cell.scale : height * 0.62;
+    // Align crown proportions with scatter.ts near trees with subtle organic width variation.
+    const width = rock ? size * cell.scale : height * (0.58 + (cell.density - 0.5) * 0.24);
     const depth = rock ? size * 0.84 : width;
     plants.push({
       position: s.position,
@@ -352,7 +356,7 @@ function patches(tiles: ScatterTiles, ground: ScatterGround, camera: Vec3, edge:
       const loX = Math.max(Math.floor(left / stride), snap(cx - extent)), loY = Math.max(Math.floor(bottom / stride), snap(cy - extent));
       const hiX = Math.min(Math.ceil((left + width) / stride), snap(cx + extent) + BLOCK);
       const hiY = Math.min(Math.ceil((bottom + width) / stride), snap(cy + extent) + BLOCK);
-      const max = stride === 1 ? Math.min(2100, range * 0.32) : range;
+      const max = stride === 1 ? Math.min(1150, range * 0.24) : range;
       for (let y = loY; y < hiY; y += BLOCK) for (let x = loX; x < hiX; x += BLOCK) {
         const endX = Math.min(x + BLOCK, hiX), endY = Math.min(y + BLOCK, hiY);
         const dir = faceParamToDir(
@@ -363,7 +367,7 @@ function patches(tiles: ScatterTiles, ground: ScatterGround, camera: Vec3, edge:
         const center = surfacePoint(ground.shape, dir, (mesh.maxHeight + mesh.minHeight) / 2);
         const bound = Math.max(endX - x, endY - y) * stride * CELL_SIZE * 0.95 + (mesh.maxHeight - mesh.minHeight) / 2;
         const d = distance(camera, center);
-        if (d - bound > max || (stride > 1 && d + bound < Math.min(2100, range * 0.32) * 0.55)) continue;
+        if (d - bound > max || (stride > 1 && d + bound < Math.min(1150, range * 0.24) * 0.55)) continue;
         if (ground.frustum && !sphereInFrustum(ground.frustum, center, bound + 40 + 0.09 * d)) continue;
         result.push({ mesh, face, x, y, endX, endY, left, bottom, width, stride, distance: d });
       }
@@ -418,7 +422,8 @@ export function createDistantScatter() {
     }
     const edge = edgeCells(equatorialRadius(ground.shape));
     const groups = patches(tiles, ground, anchor, edge, range);
-    const near = Math.min(2100, range * 0.32);
+    const near = Math.min(1150, range * 0.24);
+    const rockRange = Math.min(2100, range * 0.32);
     const ready: Plant[][] = [];
     let budget = CELLS_PER_FRAME;
     pending = 0;
@@ -475,8 +480,8 @@ export function createDistantScatter() {
         }
         let scale = 1;
         if (kind === 'grove') {
-          const start = near * (0.58 + variation * 0.38);
-          scale = Math.min(1, (d - start) / (near * 0.12), (range * (0.67 + variation * 0.33) - d) / (range * 0.38));
+          const start = near * (0.52 + variation * 0.36);
+          scale = Math.min(1, (d - start) / (near * 0.14), (range * (0.67 + variation * 0.33) - d) / (range * 0.38));
         } else if (kind === 'tree') {
           scale = Math.min(splitScale, (near * (0.62 + variation * 0.38) - d) / 130);
         } else if (kind === 'shrub') {
@@ -486,7 +491,7 @@ export function createDistantScatter() {
           scale = Math.min(1, fadeIn, fadeOut);
         } else {
           // 拉长中远景岩石视距，山坡巨岩可清晰延续至千米外
-          const end = Math.min(near, 340 + plant.width * (ground.focalPixels ?? 900) * 0.72);
+          const end = Math.min(rockRange, 340 + plant.width * (ground.focalPixels ?? 900) * 0.72);
           scale = Math.min(splitScale, (end - d) / 95);
         }
         if (scale <= 0) continue;

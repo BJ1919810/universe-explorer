@@ -44,6 +44,7 @@ import {
   length,
   max,
   clamp,
+  cross,
   mix,
   min,
   mx_noise_float,
@@ -58,6 +59,7 @@ import type Node from 'three/src/nodes/core/Node.js';
 import type UniformNode from 'three/src/nodes/core/UniformNode.js';
 import type { AtmosphereParams } from '../universe/bodies.ts';
 import { createCloudVolume } from './clouds.ts';
+import { NIGHT_PALETTE } from './nightSky.ts';
 import type { BodyShape } from '../planet/shape.ts';
 
 export const VIEW_STEPS = 12;
@@ -85,6 +87,8 @@ export interface AtmosphereNodes {
   readonly cameraPlanetPos: UniformNode<'vec3'>;
   readonly sunDirection: UniformNode<'vec3'>;
   readonly stellarTint: UniformNode<'vec3'>;
+  readonly galNormal: UniformNode<'vec3'>;
+  readonly galCore: UniformNode<'vec3'>;
   readonly planetRadius: UniformNode<'float'>;
   readonly atmosphereRadius: UniformNode<'float'>;
   readonly scaleHeight: UniformNode<'float'>;
@@ -113,6 +117,8 @@ export const createAtmosphereNodes = (params: AtmosphereParams, shape?: BodyShap
   const cameraPlanetPos = uniform(new Vector3()).setGroup(renderGroup);
   const sunDirection = uniform(new Vector3(1, 0, 0)).setGroup(renderGroup);
   const stellarTint = uniform(new Vector3(1, 1, 1)).setGroup(renderGroup);
+  const galNormal = uniform(new Vector3(0, 1, 0)).setGroup(renderGroup);
+  const galCore = uniform(new Vector3(-1, 0, 0)).setGroup(renderGroup);
   const planetRadius = uniform(0).setGroup(renderGroup);
   const scaleHeight = uniform(params.scaleHeight).setGroup(renderGroup);
   const atmosphereRadius = uniform(0).setGroup(renderGroup);
@@ -204,42 +210,44 @@ export const createAtmosphereNodes = (params: AtmosphereParams, shape?: BodyShap
         const dens = density(heightAboveSurface(p));
 
         // 积分至比该点高 6 个标高的等密度面。低太阳高度角下光程显著长于 6H。
-        const b = dot(p, sun);
-        const delta = sunHeight.mul(length(p).mul(2).add(sunHeight));
-        const sunSpan = b.mul(b).add(sunA.mul(delta)).sqrt().sub(b).div(sunA);
-        const odSun = float(0).toVar();
-        // Above the horizon a nearly exponential solar column has a cheap
-        // curvature correction. Bound k before using it, and blend back to
-        // quadrature near the tangent (or on very small worlds).
-        const cosine=b.div(length(p).mul(sunA.sqrt()));
-        const k=scaleHeight.div(length(p)).mul(float(1).sub(cosine.mul(cosine)))
-          .div(cosine.mul(cosine).max(0.0001));
-        const fast=smoothstep(0.19,0.28,cosine)
-          .mul(float(1).sub(smoothstep(0.02,0.04,k)))
-          .mul(allowFastSolar);
-        If(fast.lessThan(1),()=>{
-          Loop(SUN_STEPS, ({ i: j }) => {
-            const v = float(j).add(0.5).div(SUN_STEPS);
-            const ps = p.add(sun.mul(sunSpan.mul(v.mul(v))));
-            odSun.addAssign(density(heightAboveSurface(ps)).mul(sunSpan).mul(v).mul(2 / SUN_STEPS));
-          });
-        });
-        const column=dens.mul(scaleHeight).mul(1-Math.exp(-6)).div(cosine.max(0.01).mul(k.add(1)));
-        odSun.assign(mix(odSun,column,fast));
-
         // Fractional visibility across the segment's projected footprint on
         // the planet shadow. Do not turn a whole segment off in one pixel.
+        const b = dot(p, sun);
         const tangent=p.sub(sun.mul(min(b,0).div(sunA)));
         const clearance=length(tangent).sub(planetRadius);
         const width=abs(dot(normalize(tangent),stepDir)).mul(dt).mul(0.6).add(140);
         const lit=mix(smoothstep(width.negate(),width,clearance),float(1),
           smoothstep(-0.012,0,b.div(planetRadius)));
 
-        // 逐采样点的透过率：用「到当前采样点为止」的光学厚度，
-        // 而不是最终厚度回代，否则近处采样被过度衰减。
-        const odPartial = od.add(dens.mul(dt).mul(0.5));
-        const extinction = exp(extinctionCoeff.mul(odPartial.add(odSun)).negate());
-        inscatter.addAssign(extinction.mul(dens.mul(dt).mul(lit)));
+        If(lit.greaterThan(0.0005),()=>{
+          const delta = sunHeight.mul(length(p).mul(2).add(sunHeight));
+          const sunSpan = b.mul(b).add(sunA.mul(delta)).sqrt().sub(b).div(sunA);
+          const odSun = float(0).toVar();
+          // Above the horizon a nearly exponential solar column has a cheap
+          // curvature correction. Bound k before using it, and blend back to
+          // quadrature near the tangent (or on very small worlds).
+          const cosine=b.div(length(p).mul(sunA.sqrt()));
+          const k=scaleHeight.div(length(p)).mul(float(1).sub(cosine.mul(cosine)))
+            .div(cosine.mul(cosine).max(0.0001));
+          const fast=smoothstep(0.19,0.28,cosine)
+            .mul(float(1).sub(smoothstep(0.02,0.04,k)))
+            .mul(allowFastSolar);
+          If(fast.lessThan(1),()=>{
+            Loop(SUN_STEPS, ({ i: j }) => {
+              const v = float(j).add(0.5).div(SUN_STEPS);
+              const ps = p.add(sun.mul(sunSpan.mul(v.mul(v))));
+              odSun.addAssign(density(heightAboveSurface(ps)).mul(sunSpan).mul(v).mul(2 / SUN_STEPS));
+            });
+          });
+          const column=dens.mul(scaleHeight).mul(1-Math.exp(-6)).div(cosine.max(0.01).mul(k.add(1)));
+          odSun.assign(mix(odSun,column,fast));
+
+          // 逐采样点的透过率：用「到当前采样点为止」的光学厚度，
+          // 而不是最终厚度回代，否则近处采样被过度衰减。
+          const odPartial = od.add(dens.mul(dt).mul(0.5));
+          const extinction = exp(extinctionCoeff.mul(odPartial.add(odSun)).negate());
+          inscatter.addAssign(extinction.mul(dens.mul(dt).mul(lit)));
+        });
         od.addAssign(dens.mul(dt));
       });
 
@@ -260,7 +268,7 @@ export const createAtmosphereNodes = (params: AtmosphereParams, shape?: BodyShap
     const halfChord=max(atmosphereRadius.mul(atmosphereRadius).sub(dot(offset,offset)),0).div(a).sqrt();
     const entry=max(0,closest.sub(halfChord));
     const skip=skipClouds ?? float(0);
-    const volume=clouds.trace(o,d,sunDirection,planetRadius,limit,entry,stellarTint,skip);
+    const volume=clouds.trace(o,d,sunDirection,planetRadius,limit,entry,stellarTint,skip,float(!surface && temperate ? 1 : 0));
     const direct=transmittance(air.w);
     // Approximate diffuse twilight over the visible atmospheric column.
     // The optical depth keeps this term zero in vacuum and on short rays.
@@ -301,28 +309,138 @@ export const createAtmosphereNodes = (params: AtmosphereParams, shape?: BodyShap
         .mul(smoothstep(0.18, 0.50, sunElevation))
         .mul(float(1).sub(smoothstep(4000, 18000, altitude)))
       : vec3(0);
-    const scatterLight = air.xyz.add(indirect).mul(cooling).add(rimLight).add(horizonGlow);
+    let scatterLight = air.xyz.add(indirect).mul(cooling).add(rimLight).add(horizonGlow);
+    const nightAlt = float(1).sub(smoothstep(4500, 16000, altitude));
+    const nightMask = float(1).sub(smoothstep(-0.18, -0.02, sunElevation));
+    const nightWeight = nightMask.mul(nightAlt);
+    const nightTint = mix(stellarTint, vec3(1), 0.85);
+    if (!surface && temperate) {
+      const moonDir = clouds.moonDir;
+      const moonIntensity = clouds.moonIntensity;
+      const nightAdd = Fn(() => {
+        const acc = vec3(0).toVar();
+        If(nightWeight.greaterThan(0.001),()=>{
+          const skyElevClamped = clamp(dot(d, normalize(u)), 0, 1);
+          const midMix = smoothstep(0.0, 0.22, skyElevClamped);
+          const zenithMix = smoothstep(0.14, 0.48, skyElevClamped);
+          const baseSky = mix(
+            mix(vec3(...NIGHT_PALETTE.horizon), vec3(...NIGHT_PALETTE.midSky), midMix),
+            vec3(...NIGHT_PALETTE.zenith),
+            zenithMix,
+          );
+          const horizonMistBand = vec3(...NIGHT_PALETTE.horizon).mul(exp(skyElevClamped.mul(-8.5)).mul(0.24));
+          const moonCos = clamp(dot(d, moonDir), 0, 1);
+          const mc2 = moonCos.mul(moonCos);
+          const mc4 = mc2.mul(mc2);
+          const mc8 = mc4.mul(mc4);
+          const mc14 = mc8.mul(mc4).mul(mc2);
+          const mc16 = mc8.mul(mc8);
+          const mc32 = mc16.mul(mc16);
+          const moonSide = dot(d, moonDir).mul(0.5).add(0.5);
+          const skyBody = baseSky.add(horizonMistBand).mul(mix(float(0.68), float(1.10), moonSide));
+          const haloHorizFade = smoothstep(-0.04, 0.14, dot(d, normalize(u)));
+          const haloFar = mc14.mul(vec3(...NIGHT_PALETTE.moonHaloFar)).mul(mix(float(0.55), float(1.0), haloHorizFade));
+          const haloNear = mc32.mul(mc16).mul(mc4).mul(vec3(...NIGHT_PALETTE.moonHaloNear));
+          const moonCorona = exp(moonCos.sub(1).mul(950.0)).mul(vec3(0.32, 0.82, 0.98));
+          const moonHalo = haloFar.add(haloNear).add(moonCorona).mul(moonIntensity);
+          const nightAirglow = skyBody.add(moonHalo).mul(nightWeight).mul(nightTint);
+
+          const galLat = dot(d, galNormal);
+          const galSide = normalize(cross(galNormal, galCore));
+          const galLon = dot(d, galSide);
+          const coreAlign = dot(d, galCore);
+          const galPos = vec3(galLon.mul(3.6), galLat.mul(13.5), coreAlign.mul(3.6));
+          const nWarp = mx_noise_float(galPos.mul(0.65).add(vec3(1.7, 0.9, 2.3)));
+          const nDetail = mx_noise_float(galPos.mul(1.65).add(vec3(nWarp.mul(0.9))));
+          const nFine = mx_noise_float(galPos.mul(3.4).sub(vec3(nDetail.mul(0.55))));
+          const warpedLat = galLat.add(nWarp.sub(0.5).mul(0.095));
+          const outerRibbon = exp(warpedLat.mul(warpedLat).mul(-22.0));
+          const innerRibbon = exp(warpedLat.mul(warpedLat).mul(-62.0));
+          const dustRift = float(1).sub(exp(galLat.add(nDetail.sub(0.5).mul(0.055)).pow(2).mul(-250.0))
+            .mul(smoothstep(0.18, 0.72, nDetail.add(0.35))).mul(0.70));
+          const coreGain = float(0.45).add(smoothstep(-0.35, 0.85, coreAlign).mul(0.85));
+          const filament = smoothstep(-0.35, 0.65, nDetail.mul(0.65).add(nFine.mul(0.35)));
+          const knot = smoothstep(0.34, 0.82, nFine.add(0.22)).mul(innerRibbon);
+          const galHorizonFade = smoothstep(-0.04, 0.14, dot(d, normalize(u)));
+          const moonHaloRecede = float(1).sub(mc4.mul(mc2).mul(moonIntensity).mul(0.85));
+          const outerCol = vec3(0.004, 0.022, 0.052);
+          const innerCol = vec3(0.010, 0.042, 0.088);
+          const knotCol = vec3(0.020, 0.064, 0.115);
+          const milkySilk = outerCol.mul(outerRibbon).mul(filament.mul(0.65).add(0.35))
+            .add(innerCol.mul(innerRibbon).mul(filament.mul(0.75).add(0.25)))
+            .add(knotCol.mul(knot).mul(0.24))
+            .mul(dustRift)
+            .mul(coreGain)
+            .mul(galHorizonFade)
+            .mul(moonHaloRecede)
+            .mul(0.45)
+            .mul(nightWeight)
+            .mul(nightTint);
+          acc.assign(nightAirglow.add(milkySilk));
+        });
+        return acc;
+      })();
+      scatterLight = scatterLight.add(nightAdd);
+    }
     const shade=surface ? clouds.shadowMasked(o.add(d.mul(limit)),sunDirection,planetRadius,
       max(skip,smoothstep(155000,180000,altitude))) : float(1);
-    let radiance = scatterLight.mul(strength).mul(volume.w).add(volume.xyz);
-    let transmission = mix(vec3(1),direct,strength).mul(volume.w);
-    // WP3-R1 近地指数高度雾：仅在 0–16 km 白昼/黄昏生效，午夜与 V03(30km) 严格归零，
-    // 按实际视线距离 + 低谷高度权重拉出 3–4 层粉蓝空气透视。
+    const skyHaze = scatterLight.mul(strength);
+    const farClouds = (!surface && temperate)
+      ? clouds.impasto(o, d, sunDirection, planetRadius, stellarTint, skip, skyHaze)
+      : vec4(0, 0, 0, 1);
+    const bgRadiance = skyHaze.mul(farClouds.w).add(farClouds.xyz);
+    let bgTrans = mix(vec3(1), direct, strength).mul(farClouds.w);
+    if (!surface && temperate) {
+      const moonCosBg = clamp(dot(d, clouds.moonDir), 0, 1);
+      const moonDiscProtect = smoothstep(0.9975, 0.9993, moonCosBg);
+      const b2 = moonCosBg.mul(moonCosBg);
+      const b4 = b2.mul(b2);
+      const b8 = b4.mul(b4);
+      const b14 = b8.mul(b4).mul(b2);
+      const moonHaloDim = b14.mul(clouds.moonIntensity);
+      const horizDim = exp(abs(dot(normalize(u), v)).mul(-6.0));
+      const starDim = clamp(
+        float(1).sub(moonHaloDim.mul(float(1).sub(moonDiscProtect)).mul(0.80))
+          .sub(horizDim.mul(float(1).sub(moonDiscProtect)).mul(0.68)),
+        0.16,
+        1.0,
+      );
+      bgTrans = bgTrans.mul(mix(float(1), starDim, nightWeight));
+    }
+    let radiance = bgRadiance.mul(volume.w).add(volume.xyz);
+    let transmission = bgTrans.mul(volume.w);
+    // 近地指数高度雾：白昼/黄昏渐进空气透视 + 夜间统一冷青蓝低空雾带，0–16 km 生效，轨道与 V03(30km) 严格归零。
     if (surface && temperate) {
-      const fogAlt = float(1).sub(smoothstep(4500, 16000, altitude));
+      const fogAlt = nightAlt;
       const fogDay = smoothstep(-0.04, 0.36, sunElevation);
       const fogDusk = smoothstep(-0.16, 0.04, sunElevation).mul(float(1).sub(smoothstep(0.05, 0.32, sunElevation)));
       const surfPos = o.add(d.mul(limit));
       const surfH = max(0, heightAboveSurface(scaled(surfPos, axisScaleY)));
       const valleyFactor = exp(surfH.div(float(-3200)));
-      const fogRaw = float(1).sub(exp(limit.mul(-0.000075).mul(valleyFactor.mul(0.55).add(0.45))))
-        .mul(smoothstep(220, 1800, limit));
-      const fogAmt = clamp(fogRaw, 0, 0.36).mul(fogAlt).mul(strength).mul(fogDay.add(fogDusk.mul(0.45)));
+      const fogRaw = float(1).sub(exp(limit.mul(-0.000135).mul(valleyFactor.mul(0.55).add(0.45))))
+        .mul(smoothstep(130, 900, limit));
+      const fogAmt = clamp(fogRaw, 0, 0.50).mul(fogAlt).mul(strength).mul(fogDay.add(fogDusk.mul(0.55)));
       const dayFogCol = vec3(0.32, 0.58, 0.92);
       const duskFogCol = mix(vec3(0.48, 0.38, 0.58), vec3(0.76, 0.56, 0.44), toward);
       const fogColor = mix(duskFogCol, dayFogCol, fogDay).mul(stellarTint);
       radiance = radiance.mul(float(1).sub(fogAmt)).add(fogColor.mul(fogAmt));
       transmission = transmission.mul(float(1).sub(fogAmt));
+
+      const nightFogMask = nightWeight.mul(strength);
+      const relH = max(0, surfH.sub(max(0, altitude.max(0).sub(25))));
+      const lowMist = float(1).sub(exp(max(0, limit.sub(12)).mul(-0.0055))).mul(0.42).mul(exp(relH.mul(-1 / 55)));
+      const farFog = float(1).sub(exp(max(0, limit.sub(20)).mul(-0.00058))).mul(0.985);
+      const nightFogAmt = clamp(float(1).sub(float(1).sub(lowMist).mul(float(1).sub(farFog))), 0, 0.985).mul(nightFogMask);
+      const moonSideS = dot(d, clouds.moonDir).mul(0.5).add(0.5);
+      const moonCosS = clamp(dot(d, clouds.moonDir), 0, 1);
+      const m2 = moonCosS.mul(moonCosS);
+      const m4 = m2.mul(m2);
+      const m14 = m4.mul(m4).mul(m4).mul(m2);
+      const nightFogCol = vec3(...NIGHT_PALETTE.horizon).mul(mix(float(0.72), float(1.08), moonSideS))
+        .add(vec3(...NIGHT_PALETTE.moonHaloFar).mul(m14).mul(clouds.moonIntensity).mul(0.55))
+        .mul(nightTint);
+      radiance = radiance.mul(float(1).sub(nightFogAmt)).add(nightFogCol.mul(nightFogAmt));
+      transmission = transmission.mul(float(1).sub(nightFogAmt));
     }
     return {
       radiance,
@@ -337,6 +455,8 @@ export const createAtmosphereNodes = (params: AtmosphereParams, shape?: BodyShap
     cameraPlanetPos,
     sunDirection,
     stellarTint,
+    galNormal,
+    galCore,
     planetRadius,
     atmosphereRadius,
     scaleHeight,

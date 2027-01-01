@@ -625,7 +625,7 @@ export class TerrainMaterials {
         // ── 林缘地表层次（仅近景陆地 + 试点外生效，零影响 V01/Beach/V10/V12/ECO-01B） ──
         if (this.woodland) {
           const dist = length(positionWorld);
-          const nearFloor = float(1).sub(smoothstep(260, 1250, dist));
+          const nearFloor = float(1).sub(smoothstep(55, 220, dist));
           const aboveSeaFloor = smoothstep(float(1.8), float(7.5), elev);
           const floorWeight = animeWeight.mul(nearFloor).mul(aboveSeaFloor);
           const worldPt = normalize(positionWorld.add(this.cameraFixed)).mul(this.bodyRadius);
@@ -656,14 +656,14 @@ export class TerrainMaterials {
           const canopyShade = animeCol.mul(vec3(0.68, 0.78, 0.66));
           animeCol = mix(animeCol, canopyShade, suitFloor.mul(wf.canopy).mul(0.62));
 
-          // 3) 暖琥珀松针落叶腐殖层（高频碎屑明暗变化）
+          // 3) 暖琥珀松针落叶腐殖层（紧收至林冠内部，避免中景平原出现棕色斑块）
           const litterCol = color(0x745030).mul(microGrain);
-          const litterMask = suitFloor.mul(wf.litter).mul(0.78);
+          const litterMask = suitFloor.mul(wf.litter).mul(smoothstep(float(0.32), float(0.72), wf.canopy)).mul(0.54);
           animeCol = mix(animeCol, litterCol, litterMask);
 
           // 4) 林缘根系裸土与微陡土坡
           const bankSlope = smoothstep(float(0.18), float(0.44), attribute('slope', 'float'));
-          const soilMask = clamp(wf.soil.add(bankSlope.mul(0.45)), 0, 1).mul(suitFloor).mul(0.66);
+          const soilMask = clamp(wf.soil.add(bankSlope.mul(0.30)), 0, 1).mul(suitFloor).mul(0.36);
           const soilCol = color(0x886c4e).mul(microGrain);
           animeCol = mix(animeCol, soilCol, soilMask);
 
@@ -680,8 +680,10 @@ export class TerrainMaterials {
 
         albedo = mix(albedo, animeCol, animeWeight);
         const beam=directGain(mu,atmosphere.rayleigh.mul(atmosphere.scaleHeight));
+        const nightLightPass = float(1).sub(smoothstep(-0.18, -0.05, mu))
+          .mul(float(1).sub(smoothstep(4500, 16000, altitude)));
         attachStylizedLighting(m, 'terrain');
-        filterSun(m,mix(vec3(1),beam,this.atmosphereStrength).mul(air.sunVisibility));
+        filterSun(m, mix(vec3(1), beam, this.atmosphereStrength).mul(air.sunVisibility).max(vec3(nightLightPass)));
         // Removed uncorrelated orbital microTex forest/landTone modulation so continents
         // derive solely from ClimateField + woodlandMap + real terrain elevation at all altitudes.
         m.colorNode = albedo.mul(fill);

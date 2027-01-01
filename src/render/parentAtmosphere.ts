@@ -217,6 +217,19 @@ function buildBaseSurfaceNode(body: BodyDefinition, field?: SharedHaloGeometry['
       smoothstep(-0.17, 0.56, level));
   }
 
+  if (body.surfaceStyle === 'lunar') {
+    const p = normalize(positionLocal);
+    const phase = uniform((deriveSeed(body.id, 'stone') % 1000) * 0.00628);
+    const broad = mx_noise_float(p.mul(3.1).add(phase));
+    const basins = mx_noise_float(p.mul(9.5).add(broad.mul(0.70)));
+    const craters = mx_noise_float(p.mul(34.0).add(basins.mul(0.65)));
+    const fine = float(1).sub(smoothstep(0.008, 0.05, length(fwidth(p))));
+    const mariaMask = smoothstep(-0.22, 0.34, broad.mul(0.78).add(basins.mul(0.42)));
+    const mariaCol = vec3(0.36, 0.56, 0.72);
+    const highlandCol = vec3(0.84, 1.08, 1.14);
+    const ejecta = smoothstep(0.28, 0.62, craters.mul(fine)).mul(0.16);
+    return mix(mariaCol, highlandCol, mariaMask).add(vec3(0.88, 1.06, 1.12).mul(ejecta));
+  }
   if (body.surfaceStyle === 'volcanic') {
     const p = normalize(positionLocal);
     const phase = uniform((deriveSeed(body.id, 'lava') % 1000) * 0.00628);
@@ -242,13 +255,11 @@ function buildBaseSurfaceNode(body: BodyDefinition, field?: SharedHaloGeometry['
       ? 0x9ddef5
       : body.surfaceStyle === 'basalt'
         ? 0x665561
-        : body.surfaceStyle === 'lunar'
-          ? 0x7689a3
-          : body.surfaceStyle === 'martian'
-            ? 0xb8663d
-            : body.seaLevel < 0
-              ? 0xc9a66d
-              : 0x0c3160;
+        : body.surfaceStyle === 'martian'
+          ? 0xb8663d
+          : body.seaLevel < 0
+            ? 0xc9a66d
+            : 0x0c3160;
   const p = normalize(positionLocal);
   const phase = uniform((deriveSeed(body.id, 'stone') % 1000) * 0.00628);
   const broad = mx_noise_float(p.mul(3.3).add(phase));
@@ -272,7 +283,7 @@ export function createPlanetProxy(
   const hasAtmo = hasAtmosphericShell(body);
   const geometry = hasAtmo ? new SphereGeometry(1, 128, 80) : new SphereGeometry(1, 48, 32);
   const material = new MeshBasicNodeMaterial();
-  const shared = hasAtmo ? acquireSharedHaloGeometry() : undefined;
+  const shared = hasAtmo && body.surfaceStyle !== 'lunar' ? acquireSharedHaloGeometry() : undefined;
   const baseRgb = buildBaseSurfaceNode(body, shared?.weather);
 
   // Reference the caller's Vector3 instance directly (mutated in-place per frame).
@@ -285,8 +296,18 @@ export function createPlanetProxy(
   const mu = dot(nW, sW);
 
   if (!shared) {
-    const cosine = mu.max(0);
-    material.colorNode = baseRgb.mul(stellarTint).mul(cosine.mul(1.2).add(0.006));
+    if (body.surfaceStyle === 'lunar') {
+      const litPhase = smoothstep(-0.14, 0.28, mu).mul(mu.max(0).pow(0.42).mul(0.86).add(0.14));
+      const ndotv = clamp(dot(normalize(normalView), normalize(positionViewDirection)), 0, 1);
+      const limb = pow(float(1).sub(ndotv), float(3.2));
+      const moonTint = mix(stellarTint, vec3(1), 0.92);
+      const lunarRim = vec3(0.32, 0.92, 1.16).mul(limb).mul(smoothstep(-0.10, 0.45, mu)).mul(resolved);
+      const earthshine = vec3(0.012, 0.022, 0.042).mul(float(1).sub(litPhase)).mul(resolved);
+      material.colorNode = baseRgb.mul(moonTint).mul(litPhase.mul(2.65)).add(lunarRim).add(earthshine);
+    } else {
+      const cosine = mu.max(0);
+      material.colorNode = baseRgb.mul(stellarTint).mul(cosine.mul(1.2).add(0.006));
+    }
 
     const mesh = new Mesh(geometry, material);
     mesh.scale.setScalar(body.radius);

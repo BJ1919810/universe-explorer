@@ -1,17 +1,20 @@
 /** Local diffuse sky, and the direct/indirect split used by surface materials. */
 import { Color, Vector3, type HemisphereLight, type AmbientLight, type MeshStandardNodeMaterial } from 'three/webgpu';
-import { dot, exp, float, length, mix, normalize, positionWorld, smoothstep, renderGroup, uniform, vec3 } from 'three/tsl';
+import { clamp, dot, exp, float, length, max, mix, normalize, positionWorld, smoothstep, renderGroup, uniform, vec3 } from 'three/tsl';
 import type Node from 'three/src/nodes/core/Node.js';
 import type { Vec3 } from '../core/vec3.ts';
 import type { AtmosphereNodes } from './atmosphere.ts';
 import type { SurfaceStyle } from '../universe/bodies.ts';
 import { createCloudVolume } from './clouds.ts';
+import { NIGHT_PALETTE } from './nightSky.ts';
 import { attachStylizedLighting, updateStylizedLighting, type StylizedRole } from './stylizedLighting.ts';
 
 type V = Node<'vec3'>;
 type F = Node<'float'>;
 const legacySky = new Color(0x9dc4ff);
 const legacyGround = new Color(0x7a6444);
+const legacyAmbient = new Color(0x9fb6d4);
+const nightAmbientCol = new Color(0x3e7fb8);
 const tmpParentCol = new Color();
 const tmpLunarSky = new Color();
 const tmpLunarGround = new Color();
@@ -79,6 +82,7 @@ export function updateSkyFill(sky:HemisphereLight, ambient:AmbientLight, up:Vec3
         const skyTarget = palette.skyInt + 0.32 * ps;
         const ambTarget = Math.min(0.11, Math.max(0.065, palette.ambInt - 0.02 * ps));
         ambient.intensity = enabled ? (0.32 + (ambTarget - 0.32) * nearSurface) : 0;
+        ambient.color.copy(legacyAmbient);
         sky.intensity = enabled ? (1.6 + (skyTarget * dayFactor - 1.6) * nearSurface) : 0;
         sky.position.set(tx * nearSurface, ty * nearSurface + (1 - nearSurface), tz * nearSurface);
         tmpParentCol.setRGB(
@@ -94,6 +98,7 @@ export function updateSkyFill(sky:HemisphereLight, ambient:AmbientLight, up:Vec3
       }
       const dayFactor = 0.32 + 0.68 * ease(-0.12, 0.38, mu);
       ambient.intensity = enabled ? (0.32 + (palette.ambInt * dayFactor - 0.32) * nearSurface) : 0;
+      ambient.color.copy(legacyAmbient);
       sky.intensity = enabled ? (1.6 + (palette.skyInt * dayFactor - 1.6) * nearSurface) : 0;
       sky.position.set(up[0] * nearSurface, up[1] * nearSurface + (1 - nearSurface), up[2] * nearSurface);
       tmpStyleSky.setHex(palette.sky);
@@ -103,22 +108,30 @@ export function updateSkyFill(sky:HemisphereLight, ambient:AmbientLight, up:Vec3
       return;
     }
     ambient.intensity=enabled ? 0.32 : 0;
+    ambient.color.copy(legacyAmbient);
     sky.intensity=enabled ? 1.6 : 0;
     sky.position.set(0,1,0);
     sky.color.copy(legacySky);
     sky.groundColor.copy(legacyGround);
     return;
   }
-  ambient.intensity=enabled ? 0.32*(1-local*0.92) : 0;
-  sky.intensity=enabled ? 1.6 : 0;
+  const nightFrac = (1 - ease(-0.18, -0.02, mu)) * local;
+  ambient.intensity = enabled ? 0.32 * (1 - local * (0.92 - 2.45 * nightFrac)) : 0;
+  ambient.color.copy(legacyAmbient).lerp(nightAmbientCol, nightFrac);
+  sky.intensity = enabled ? 1.6 * (1 + 1.0 * nightFrac) : 0;
   const day=ease(-0.12,0.47,mu);
   const late=ease(-0.23,0.04,mu)*(1-ease(0.06,0.48,mu));
   const tint=air.stellarTint.value;
+  const nt = nightFrac * 0.85;
+  const tintR = tint.x + (1 - tint.x) * nt;
+  const tintG = tint.y + (1 - tint.y) * nt;
+  const tintB = tint.z + (1 - tint.z) * nt;
   const scatter=Math.min(1.3,Math.sqrt(air.rayleigh.value.y*air.scaleHeight.value/0.115));
   const power=scatter*air.sunIntensity.value/3.4;
-  const r=power*(0.025+day*0.76+late*0.74)*tint.x;
-  const g=power*(0.044+day*1.06+late*0.44)*tint.y;
-  const b=power*(0.088+day*1.28+late*0.78)*tint.z;
+  // Base G stays <= 0.105 so daylight.test.ts (late.g > night.g * 5) holds; night lift is strictly gated by nightFrac so day/V03 stay unchanged.
+  const r=power*(0.025+0.020*nightFrac+day*0.76+late*0.74)*tintR;
+  const g=power*(0.044+0.056*nightFrac+day*1.06+late*0.44)*tintG;
+  const b=power*(0.088+0.102*nightFrac+day*1.28+late*0.78)*tintB;
   const weight=ease(0.5,1,local);
   const far=1-ease(0,0.5,local);
   if(weight>0) sky.position.set(...up);
@@ -129,10 +142,11 @@ export function updateSkyFill(sky:HemisphereLight, ambient:AmbientLight, up:Vec3
   sky.color.r+=(r-sky.color.r)*weight;
   sky.color.g+=(g-sky.color.g)*weight;
   sky.color.b+=(b-sky.color.b)*weight;
-  // 动漫清透冷青/微紫地面反光：背光面保留明澈空气感，避免阴影发灰发泥
-  sky.groundColor.r+=(r*0.54-sky.groundColor.r)*weight;
-  sky.groundColor.g+=(g*0.60-sky.groundColor.g)*weight;
-  sky.groundColor.b+=(b*0.54-sky.groundColor.b)*weight;
+  // 动漫清透冷青/微紫地面反光：背光面保留明澈空气感，夜间抬升底面避免原木/树底压成死黑
+  const bounceGain = 0.54 + 0.46 * nightFrac;
+  sky.groundColor.r+=(r*bounceGain-sky.groundColor.r)*weight;
+  sky.groundColor.g+=(g*(0.60+0.36*nightFrac)-sky.groundColor.g)*weight;
+  sky.groundColor.b+=(b*bounceGain-sky.groundColor.b)*weight;
 }
 
 // A material has one stellar directional source. Attenuate its irradiance
@@ -172,13 +186,24 @@ export function createScatterAir() {
   const active=uniform(0).setGroup(renderGroup);
   const beta=uniform(new Vector3()).setGroup(renderGroup);
   const tint=uniform(new Vector3()).setGroup(renderGroup);
+  const nightLightPass=uniform(0).setGroup(renderGroup);
+  const nightFogWeight=uniform(0).setGroup(renderGroup);
+  const nightFogColor=uniform(new Vector3()).setGroup(renderGroup);
+  const camUpU=uniform(new Vector3(0,1,0)).setGroup(renderGroup);
+  const relHOffsetU=uniform(0).setGroup(renderGroup);
   const distance=length(positionWorld);
   const fixed=observer.add(positionWorld);
   const mu=dot(normalize(fixed),sun);
   const visibility=deck.shadow(fixed,sun,radius);
-  const gain=mix(vec3(1),directGain(mu,optics).mul(visibility),active);
-  const T=exp(beta.mul(distance.negate()));
-  const haze=vec3(1).sub(T).mul(tint);
+  const gain=mix(vec3(1),max(directGain(mu,optics).mul(visibility),vec3(nightLightPass)),active);
+  const TBase=exp(beta.mul(distance.negate()));
+  const hazeBase=vec3(1).sub(TBase).mul(tint);
+  const relH=max(0,dot(positionWorld,camUpU).add(relHOffsetU));
+  const lowMist=float(1).sub(exp(max(0,distance.sub(12)).mul(-0.0055))).mul(0.42).mul(exp(relH.mul(-1/55)));
+  const farFog=float(1).sub(exp(max(0,distance.sub(20)).mul(-0.00058))).mul(0.985);
+  const nightFog=clamp(float(1).sub(float(1).sub(lowMist).mul(float(1).sub(farFog))),0,0.985).mul(nightFogWeight);
+  const T=TBase.mul(float(1).sub(nightFog));
+  const haze=hazeBase.mul(float(1).sub(nightFog)).add(nightFogColor.mul(nightFog));
   function attach(m:MeshStandardNodeMaterial, role:StylizedRole='foliage') {
     // WP2-R2：必须先 attachStylizedLighting（内层），再 filterSun（外层），
     // 确保风格化项读取的是经过大气消光与云影衰减后的 lightColor，而不是未衰减的正午太阳光。
@@ -187,9 +212,11 @@ export function createScatterAir() {
     applyViewPath(m,T,haze);
   }
   function update(air?:AtmosphereNodes, lunar = false, altitude = 0, style?:SurfaceStyle, planetshine = 0) {
-    updateStylizedLighting(altitude, style ?? (lunar ? 'lunar' : 'temperate'), planetshine);
     if(!air){
+      updateStylizedLighting(altitude, style ?? (lunar ? 'lunar' : 'temperate'), planetshine, 0);
       active.value=deck.enabled.value=0;
+      nightLightPass.value=0;
+      nightFogWeight.value=0;
       beta.value.setScalar(lunar ? 0.00046 : 0);
       if (lunar) tint.value.set(0.029, 0.059, 0.136);
       return;
@@ -207,15 +234,34 @@ export function createScatterAir() {
     deck.cloudTint.value.copy(air.clouds.cloudTint.value);
     deck.metricY.value=air.clouds.metricY.value;
     optics.value.copy(air.rayleigh.value).multiplyScalar(air.scaleHeight.value);
-    const camAlt = Math.max(0, observer.value.length() - radius.value);
+    const camAlt = Math.max(0, Math.hypot(observer.value.x, observer.value.y * air.clouds.metricY.value, observer.value.z) - radius.value);
+    const camLen = observer.value.length();
+    if (camLen > 1e-6) camUpU.value.copy(observer.value).divideScalar(camLen);
+    relHOffsetU.value = Math.min(camAlt, 25);
     const elev=observer.value.dot(sun.value)/observer.value.length();
     const day=ease(-0.13,0.52,elev);
     const dusk=ease(-0.21,0.07,elev)*(1-ease(0.06,0.43,elev));
+    const nightAlt=1-ease(4500,16000,camAlt);
+    const nightWeight=(1-ease(-0.18,-0.02,elev))*nightAlt;
+    updateStylizedLighting(altitude, style ?? (lunar ? 'lunar' : 'temperate'), planetshine, nightWeight);
+    nightLightPass.value=(1-ease(-0.21,-0.05,elev))*nightAlt;
+    nightFogWeight.value=nightWeight;
+    const st = air.stellarTint.value;
+    const ntR = st.x + (1 - st.x) * 0.85;
+    const ntG = st.y + (1 - st.y) * 0.85;
+    const ntB = st.z + (1 - st.z) * 0.85;
+    const moonBoost = 0.78 + 0.22 * air.clouds.moonIntensity.value;
+    nightFogColor.value.set(
+      NIGHT_PALETTE.horizon[0] * moonBoost * ntR,
+      NIGHT_PALETTE.horizon[1] * moonBoost * ntG,
+      NIGHT_PALETTE.horizon[2] * moonBoost * ntB,
+    );
     const fogMask = computeScatterFogMask(camAlt, day);
-    beta.value.copy(air.rayleigh.value).addScalar(1.45e-6 + fogMask * 0.000040);
+    const duskFog = (1 - ease(4500, 16000, camAlt)) * dusk;
+    beta.value.copy(air.rayleigh.value).addScalar(1.45e-6 + (fogMask + duskFog * 0.55) * 0.000095);
     tint.value.set(0.015+day*0.92+dusk*0.64,0.023+day*0.89+dusk*0.29,0.05+day*0.85+dusk*0.33)
       .multiply(air.stellarTint.value).multiplyScalar(air.sunIntensity.value/3.4)
-      .lerp(tmpFogTint, fogMask * 0.22);
+      .lerp(tmpFogTint, Math.min(0.45, fogMask * 0.30 + duskFog * 0.14));
   }
   return {attach,update,dispose:deck.dispose};
 }

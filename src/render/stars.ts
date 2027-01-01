@@ -3,7 +3,7 @@
  *
  * 设计原则：
  *   - 深空未布星区域不绘制任何连续天穹/噪声底光，直接露出场景墨黑底色（#01030a）；
- *   - 银河完全由沿 32° 倾斜银道聚集的 26,000 颗锐利多色温微星（单次 draw call）构成：
+ *   - 银河完全由沿 32° 倾斜银道聚集的 28,000 颗锐利多色温微星（单次 draw call）构成：
  *     48% 的星点聚集在银道带与暖金银心，星点密度本身形成星尘带；
  *   - 不使用低频/域扭曲 FBM 云膜：连续半透明雾层会形成大块旋涡状油膜糊斑，
  *     因此这里改为纯点阵星尘，只有 1 px 锐星与墨黑留白。
@@ -22,7 +22,7 @@ import {
 import { attribute, uniform } from 'three/tsl';
 import { mulberry32 } from '../core/hash.ts';
 
-const STAR_COUNT = 26000;
+const STAR_COUNT = 28000;
 /** 星场基准半径（米）。实际半径由 setDistance 每帧设定。 */
 const STAR_RADIUS = 1;
 
@@ -38,6 +38,7 @@ export interface StarField {
   };
   clusterDetailWeight?(id: string): number;
   setContrast(factor: number): void;
+  setSurfaceGlow?(factor: number): void;
   readonly points: Points | Mesh;
   setObserver?(position: import('../core/vec3.ts').Vec3, dt?: number): void;
   /** q 为固定系相对惯性系的旋转；星空需施加其共轭。 */
@@ -99,9 +100,9 @@ export const createStarField = (seed: number): StarField => {
     const temp = rand();
     const warm = Math.max(0, 1 - temp * 2.0) + coreWeight * 0.45;
     const cool = Math.max(0, temp * 2.0 - 1.0) * (1 - coreWeight * 0.6);
-    colors[i * 3] = lum * (1 + warm * 0.36 - cool * 0.15);
+    colors[i * 3] = lum * (1 + warm * 0.42 - cool * 0.15);
     colors[i * 3 + 1] = lum * (1 - warm * 0.06 + cool * 0.06);
-    colors[i * 3 + 2] = lum * (1 - warm * 0.3 + cool * 0.52);
+    colors[i * 3 + 2] = lum * (1 - warm * 0.3 + cool * 0.56);
   }
 
   const geometry = new BufferGeometry();

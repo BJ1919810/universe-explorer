@@ -23,10 +23,19 @@ import {
   Vector3,
 } from 'three/webgpu';
 import {
+  abs,
+  clamp,
+  dot,
   float,
+  fract,
   length,
+  mix,
+  normalView,
+  normalize as normalizeNode,
   positionGeometry,
   positionLocal,
+  positionViewDirection,
+  pow,
   renderGroup,
   sin,
   smoothstep,
@@ -70,7 +79,7 @@ interface WeatherVisual {
 
 const WEATHER_VISUALS: Readonly<Record<WeatherKind, WeatherVisual>> = {
   clear: { color: 0xffffff, opacity: 0, velRight: 0, velUp: 0, velForward: 0, scale: [1, 1, 1], swayAmp: 0, swayFreq: 0 },
-  petals: { color: 0xffd7e8, opacity: 0.78, velRight: 1.45, velUp: -0.52, velForward: 0.75, scale: [0.065, 0.018, 0.048], swayAmp: 0.68, swayFreq: 1.45 },
+  petals: { color: 0xf5bfd4, opacity: 0.42, velRight: 1.45, velUp: -0.52, velForward: 0.75, scale: [0.062, 0.018, 0.046], swayAmp: 0.68, swayFreq: 1.45 },
   rain: { color: 0xcbeaff, opacity: 0.44, velRight: 1.8, velUp: -14.5, velForward: 0.6, scale: [0.012, 0.34, 0.012], swayAmp: 0.06, swayFreq: 2.0 },
   snow: { color: 0xf0f8ff, opacity: 0.76, velRight: 0.85, velUp: -1.15, velForward: 0.42, scale: [0.048, 0.048, 0.048], swayAmp: 0.55, swayFreq: 1.1 },
   dust: { color: 0xd98a5b, opacity: 0.42, velRight: 5.2, velUp: -0.18, velForward: 1.9, scale: [0.055, 0.025, 0.085], swayAmp: 0.32, swayFreq: 1.8 },
@@ -78,7 +87,7 @@ const WEATHER_VISUALS: Readonly<Record<WeatherKind, WeatherVisual>> = {
 };
 
 const BOX_SIZE = 28;
-const PARTICLE_COUNT = 680;
+const PARTICLE_COUNT = 260;
 const MAX_ALTITUDE = 260;
 
 /** 根据行星风格与局部气候确定默认动态气象类型（无随机闪烁，纯函数便于单测）。 */
@@ -105,10 +114,14 @@ export class WeatherParticleLayer {
   private readonly driftU = uniform(new Vector3()).setGroup(renderGroup);
   private readonly colorU = uniform(new Color(0xffffff)).setGroup(renderGroup);
   private readonly opacityU = uniform(0).setGroup(renderGroup);
+  private readonly lunarMixU = uniform(0).setGroup(renderGroup);
+  private readonly sparseMaskU = uniform(1).setGroup(renderGroup);
+  private readonly pulseU = uniform(0).setGroup(renderGroup);
   private readonly scaleU = uniform(new Vector3(0.05, 0.05, 0.05)).setGroup(renderGroup);
   private readonly swayU = uniform(new Vector3(0, 0, 0)).setGroup(renderGroup); // x=amp, y=time*freq
   private override: WeatherOverride = 'auto';
   private activeKind: WeatherKind = 'clear';
+  private fireflyActive = false;
   private lunarStardust = false;
   private fadeAlpha = 0;
   private windPhase = 0;
@@ -133,12 +146,19 @@ export class WeatherParticleLayer {
     const swayOffset = sin(swayPhase).mul(this.swayU.x);
     const particleCenter = wrapped.add(vec3(swayOffset, swayOffset.mul(0.25), swayOffset.mul(0.6)));
     this.material.positionNode = particleCenter.add(positionGeometry.mul(this.scaleU));
-    this.material.colorNode = this.colorU;
+    const stardustMix = smoothstep(-0.35, 0.45, sin(baseCenter.x.mul(1.7).add(baseCenter.z.mul(2.3)).add(baseCenter.y.mul(1.1))));
+    const stardustCol = mix(vec3(0.58, 0.84, 1.05), vec3(1.05, 0.90, 0.62), stardustMix.mul(0.35));
+    this.material.colorNode = mix(this.colorU, stardustCol, this.lunarMixU);
 
     const dist = length(particleCenter);
     const nearFade = smoothstep(0.9, 2.8, dist);
     const farFade = float(1).sub(smoothstep(half * 0.58, half * 0.96, dist));
-    this.material.opacityNode = this.opacityU.mul(nearFade).mul(farFade);
+    const ndv = abs(dot(normalizeNode(normalView), normalizeNode(positionViewDirection)));
+    const softEdge = pow(clamp(ndv, 0, 1), float(1.6));
+    const instSeed = fract(sin(baseCenter.x.mul(12.9898).add(baseCenter.z.mul(78.233)).add(baseCenter.y.mul(37.719))).mul(43758.5453));
+    const instKeep = instSeed.lessThanEqual(this.sparseMaskU).select(float(1), float(0));
+    const breath = mix(float(1), sin(this.swayU.y.mul(1.8).add(instSeed.mul(6.28318))).mul(0.38).add(0.62), this.pulseU);
+    this.material.opacityNode = this.opacityU.mul(nearFade).mul(farFade).mul(softEdge).mul(instKeep).mul(breath);
 
     this.mesh = new InstancedMesh(this.geometry, this.material, PARTICLE_COUNT);
     const rand = mulberry32(0x41a37b);
@@ -178,7 +198,8 @@ export class WeatherParticleLayer {
       visible: this.mesh.visible,
       kind: this.activeKind,
       override: this.override,
-      particles: this.mesh.visible ? PARTICLE_COUNT : 0,
+      fireflyActive: this.fireflyActive,
+      particles: this.mesh.visible ? Math.round(PARTICLE_COUNT * this.sparseMaskU.value) : 0,
     };
   }
 
@@ -187,12 +208,68 @@ export class WeatherParticleLayer {
     const resolved = this.override === 'auto' ? resolveWeatherKind(ctx) : (ctx.enabled && !ctx.submerged && ctx.altitudeAboveGround <= MAX_ALTITUDE ? this.override : 'clear');
     const prevKind = this.activeKind;
     this.activeKind = resolved;
+    this.fireflyActive = false;
+
+    const isNightFirefly =
+      this.override === 'auto' &&
+      ctx.enabled &&
+      !ctx.submerged &&
+      ctx.sunElevationDeg < -4 &&
+      ctx.altitudeAboveGround < 34 &&
+      (resolved === 'petals' ||
+        (resolved === 'clear' &&
+          ctx.style === 'temperate' &&
+          ctx.heightAboveSea >= -2 &&
+          ctx.heightAboveSea < 1.5 &&
+          ctx.moisture >= 0.30 &&
+          ctx.temperature >= 0.28));
+
+    const stepDt = Math.max(0, Math.min(dt, 0.1));
+    if (isNightFirefly) {
+      this.fireflyActive = true;
+      this.lunarMixU.value = 0;
+      this.mesh.visible = true;
+      this.windPhase += stepDt;
+
+      const up = ctx.upDir ? normalize(ctx.upDir) : normalize(cameraPos);
+      const ref: Vec3 = Math.abs(up[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0];
+      const right = normalize(cross(ref, up));
+      const fwd = normalize(cross(up, right));
+
+      this.tmpRight.set(right[0], right[1], right[2]);
+      this.tmpUp.set(up[0], up[1], up[2]);
+      this.tmpFwd.set(fwd[0], fwd[1], fwd[2]);
+      this.tmpMat.makeBasis(this.tmpRight, this.tmpUp, this.tmpFwd);
+      this.tmpQuat.setFromRotationMatrix(this.tmpMat);
+      this.mesh.quaternion.copy(this.tmpQuat);
+      this.mesh.position.set(0, 0, 0);
+
+      const projR = cameraPos[0] * right[0] + cameraPos[1] * right[1] + cameraPos[2] * right[2];
+      const projU = cameraPos[0] * up[0] + cameraPos[1] * up[1] + cameraPos[2] * up[2];
+      const projF = cameraPos[0] * fwd[0] + cameraPos[1] * fwd[1] + cameraPos[2] * fwd[2];
+      const mod = (v: number) => ((v % BOX_SIZE) + BOX_SIZE) % BOX_SIZE;
+      this.driftU.value.set(
+        mod(projR - 0.28 * this.windPhase),
+        mod(projU - 0.14 * this.windPhase),
+        mod(projF - 0.18 * this.windPhase),
+      );
+      const altFadeFirefly = 1 - Math.max(0, Math.min(1, (ctx.altitudeAboveGround - 20) / 14));
+      this.colorU.value.setRGB(1.85, 1.25, 0.28);
+      this.opacityU.value = 0.88 * altFadeFirefly;
+      this.scaleU.value.set(0.038, 0.038, 0.038);
+      this.swayU.value.set(0.45, this.windPhase * 1.1, 0);
+      this.sparseMaskU.value = 0.16;
+      this.pulseU.value = 1;
+      return;
+    }
 
     if (resolved === 'clear') {
       this.fadeAlpha = 0;
+      this.sparseMaskU.value = 1;
+      this.pulseU.value = 0;
       if (this.lunarStardust && ctx.enabled && !ctx.submerged &&
           ctx.altitudeAboveGround <= MAX_ALTITUDE && this.override === 'auto') {
-        this.windPhase += Math.max(0, Math.min(dt, 0.1));
+        this.windPhase += stepDt;
         const mod = (v: number) => ((v % BOX_SIZE) + BOX_SIZE) % BOX_SIZE;
         this.driftU.value.set(
           mod(cameraPos[0] - this.windPhase * 0.22),
@@ -200,19 +277,30 @@ export class WeatherParticleLayer {
           mod(cameraPos[2] - this.windPhase * 0.11),
         );
         this.colorU.value.setRGB(0.24, 0.58, 0.92);
-        this.opacityU.value = 0.26;
-        this.scaleU.value.set(0.018, 0.018, 0.018);
+        this.lunarMixU.value = 1;
+        this.opacityU.value = 0.28;
+        this.scaleU.value.set(0.017, 0.017, 0.017);
         this.swayU.value.set(0.14, this.windPhase * 0.6, 0);
         this.mesh.quaternion.identity();
         this.mesh.visible = true;
         return;
       }
       this.mesh.visible = false;
+      this.lunarMixU.value = 0;
       this.opacityU.value = 0;
       return;
     }
 
-    const stepDt = Math.max(0, Math.min(dt, 0.1));
+    this.lunarMixU.value = 0;
+    this.sparseMaskU.value = 1;
+    this.pulseU.value = 0;
+
+    if (resolved === 'petals' && this.override === 'auto' && ctx.altitudeAboveGround >= 50) {
+      this.mesh.visible = false;
+      this.opacityU.value = 0;
+      return;
+    }
+
     if (resolved !== prevKind) {
       this.fadeAlpha = this.override !== 'auto' ? 1 : 0.35;
     } else if (this.fadeAlpha < 1) {
@@ -249,10 +337,18 @@ export class WeatherParticleLayer {
     );
 
     // 高度与昼夜照明柔和调制（火光余烬自带发光不受黑夜衰减）
-    const altFade = 1 - Math.max(0, Math.min(1, (ctx.altitudeAboveGround - 140) / (MAX_ALTITUDE - 140)));
-    const dayScale = resolved === 'embers' ? 1.0 : 0.35 + 0.65 * Math.max(0, Math.min(1, (ctx.sunElevationDeg + 8) / 26));
-    this.colorU.value.setHex(vis.color).multiplyScalar(dayScale);
-    this.opacityU.value = vis.opacity * altFade * this.fadeAlpha;
+    const altFade = resolved === 'petals' && this.override === 'auto'
+      ? 1 - Math.max(0, Math.min(1, (ctx.altitudeAboveGround - 22) / 28))
+      : 1 - Math.max(0, Math.min(1, (ctx.altitudeAboveGround - 140) / (MAX_ALTITUDE - 140)));
+    const isNightRain = resolved === 'rain' && ctx.sunElevationDeg < -4;
+    if (isNightRain) {
+      this.colorU.value.setHex(0x5088b8);
+      this.opacityU.value = 0.22 * altFade * this.fadeAlpha;
+    } else {
+      const dayScale = resolved === 'embers' ? 1.0 : 0.35 + 0.65 * Math.max(0, Math.min(1, (ctx.sunElevationDeg + 8) / 26));
+      this.colorU.value.setHex(vis.color).multiplyScalar(dayScale);
+      this.opacityU.value = vis.opacity * altFade * this.fadeAlpha;
+    }
     this.scaleU.value.set(vis.scale[0], vis.scale[1], vis.scale[2]);
     this.swayU.value.set(vis.swayAmp, this.windPhase * vis.swayFreq, 0);
   }
@@ -260,7 +356,11 @@ export class WeatherParticleLayer {
   reset(): void {
     this.mesh.visible = false;
     this.activeKind = 'clear';
+    this.fireflyActive = false;
     this.fadeAlpha = 0;
+    this.lunarMixU.value = 0;
+    this.sparseMaskU.value = 1;
+    this.pulseU.value = 0;
     this.opacityU.value = 0;
   }
 

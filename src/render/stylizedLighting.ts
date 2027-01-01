@@ -63,6 +63,15 @@ const LUNAR_PALETTE: StylizedPalette = {
   coolShadowStrength: 0.14,
 };
 
+const NIGHT_PALETTE_STYLE: StylizedPalette = {
+  shadeTint: [0.22, 0.50, 0.88],
+  sssTint: [0.18, 0.62, 0.42],
+  rimTint: [0.48, 0.86, 1.08],
+  sssStrength: 0.14,
+  rimStrength: 0.14,
+  coolShadowStrength: 0.24,
+};
+
 const ORBIT_PALETTE: StylizedPalette = {
   shadeTint: [0.52, 0.76, 1.08],
   sssTint: [0.62, 0.86, 0.24],
@@ -83,8 +92,13 @@ export function stylizedAltitudeWeight(altitude: number): number {
   return 1 - smooth01(12_000, 65_000, altitude);
 }
 
-/** 白昼 / 月面 / 轨道色调参数切换（纯函数，供单测与每帧 uniform 更新共用）。 */
-export function resolveStylizedPalette(style: SurfaceStyle, altitude = 0, planetshine = 0): StylizedPalette {
+/** 白昼 / 夜间 / 月面 / 轨道色调参数切换（纯函数，供单测与每帧 uniform 更新共用）。 */
+export function resolveStylizedPalette(
+  style: SurfaceStyle,
+  altitude = 0,
+  planetshine = 0,
+  nightWeight = 0,
+): StylizedPalette {
   const weight = stylizedAltitudeWeight(altitude);
   if (weight <= 0) return ORBIT_PALETTE;
   if (style === 'lunar') {
@@ -102,7 +116,29 @@ export function resolveStylizedPalette(style: SurfaceStyle, altitude = 0, planet
       sssStrength: 0.0,
     };
   }
-  return DAY_PALETTE;
+  const nw = clamp01(nightWeight);
+  if (nw <= 0) return DAY_PALETTE;
+  const lerp = (a: number, b: number) => a + (b - a) * nw;
+  return {
+    shadeTint: [
+      lerp(DAY_PALETTE.shadeTint[0], NIGHT_PALETTE_STYLE.shadeTint[0]),
+      lerp(DAY_PALETTE.shadeTint[1], NIGHT_PALETTE_STYLE.shadeTint[1]),
+      lerp(DAY_PALETTE.shadeTint[2], NIGHT_PALETTE_STYLE.shadeTint[2]),
+    ],
+    sssTint: [
+      lerp(DAY_PALETTE.sssTint[0], NIGHT_PALETTE_STYLE.sssTint[0]),
+      lerp(DAY_PALETTE.sssTint[1], NIGHT_PALETTE_STYLE.sssTint[1]),
+      lerp(DAY_PALETTE.sssTint[2], NIGHT_PALETTE_STYLE.sssTint[2]),
+    ],
+    rimTint: [
+      lerp(DAY_PALETTE.rimTint[0], NIGHT_PALETTE_STYLE.rimTint[0]),
+      lerp(DAY_PALETTE.rimTint[1], NIGHT_PALETTE_STYLE.rimTint[1]),
+      lerp(DAY_PALETTE.rimTint[2], NIGHT_PALETTE_STYLE.rimTint[2]),
+    ],
+    sssStrength: lerp(DAY_PALETTE.sssStrength, NIGHT_PALETTE_STYLE.sssStrength),
+    rimStrength: lerp(DAY_PALETTE.rimStrength, NIGHT_PALETTE_STYLE.rimStrength),
+    coolShadowStrength: lerp(DAY_PALETTE.coolShadowStrength, NIGHT_PALETTE_STYLE.coolShadowStrength),
+  };
 }
 
 // 共享渲染组 uniform：所有 attach 的材质共用同一组每帧标量，无逐材质资源。
@@ -184,10 +220,11 @@ export function updateStylizedLighting(
   altitude: number,
   style: SurfaceStyle = 'temperate',
   planetshine = 0,
+  nightWeight = 0,
 ): void {
   if (disposed) return;
   weight.value = stylizedAltitudeWeight(altitude);
-  const p = resolveStylizedPalette(style, altitude, planetshine);
+  const p = resolveStylizedPalette(style, altitude, planetshine, nightWeight);
   shadeTint.value.set(...p.shadeTint);
   sssTint.value.set(...p.sssTint);
   rimTint.value.set(...p.rimTint);

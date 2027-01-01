@@ -38,7 +38,7 @@ export interface CameraPreset {
     | 'V13' | 'V14' | 'V15' | 'V16' | 'V17' | 'V18' | 'V19' | 'V20'
     | 'V21' | 'Lagoon' | 'Beach' | 'DeepSea' | 'Earth' | 'Valley' | 'Trail' | 'Moon' | 'Mars' | 'Jupiter' | 'Sun' | 'Olympus' | 'Tycho' | 'Departure' | 'Arrival'
     // WILD-02 三系异星精选着陆点
-    | 'IceHaven' | 'MartianCanyon' | 'LunarGrove' | 'MoonlitRidge';
+    | 'IceHaven' | 'MartianCanyon' | 'LunarGrove' | 'MoonlitRidge' | 'StarlitCove';
   /** Use a specific epoch offset instead of solving for a lighting angle. */
   readonly time?: number;
   readonly title: string;
@@ -457,8 +457,26 @@ export const MOONLIT_RIDGE: CameraPreset = {
   sunElevationDeg: 8.285492406137488,
 };
 
+export const STARLIT_COVE: CameraPreset = {
+  id: 'StarlitCove',
+  title: '星海湾 · 霜月银河',
+  bodyId: 'ue:sector:1:42:6,3,3:b',
+  dir: [0.7436664537338512, -0.6630365150944617, 0.08569005334523565],
+  altitude: 0,
+  heightAboveGround: 4.5,
+  heading: [0.13895448982317538, 0.2786087400637359, 0.9502993316413932],
+  pitch: 0.05,
+  fovYDeg: 54,
+  time: 2508873.9362770254,
+  sunElevationDeg: -28.3,
+};
+
 export const presetById = (id: string): CameraPreset | undefined =>
-  id === MOONLIT_RIDGE.id ? MOONLIT_RIDGE : CAMERA_PRESETS.find((p) => p.id === id) ?? CURATED_ALIEN_PRESETS.find((p) => p.id === id);
+  id === MOONLIT_RIDGE.id
+    ? MOONLIT_RIDGE
+    : id === STARLIT_COVE.id
+      ? STARLIT_COVE
+      : CAMERA_PRESETS.find((p) => p.id === id) ?? CURATED_ALIEN_PRESETS.find((p) => p.id === id);
 
 
 /**

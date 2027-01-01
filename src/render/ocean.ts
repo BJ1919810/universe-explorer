@@ -15,6 +15,7 @@ import { mulberry32 } from '../core/hash.ts';
 import type { AtmosphereNodes } from './atmosphere.ts';
 import { applyViewPath, directGain, filterSun } from './daylight.ts';
 import { createShallows } from './shallows.ts';
+import { NIGHT_PALETTE } from './nightSky.ts';
 
 type V = Node<'vec3'>;
 type F = Node<'float'>;
@@ -60,7 +61,9 @@ export function createOcean(air: AtmosphereNodes, strength: F, sea: number) {
     texture3D(noise, p.div(GRID * layers[i]!.scale).add(phases[i]!), 0).xyz.sub(0.5);
   const slope = (p: V, distance: F) => {
     const a = field(p, 0).mul(0.27);
-    const b = field(p, 1).mul(0.18).mul(float(1).sub(smoothstep(45, 160, distance)));
+    // Rotate octave b independently to break grid repeat without a dependent texture fetch stall.
+    const pb = vec3(p.x.mul(0.80).sub(p.z.mul(0.60)), p.y, p.x.mul(0.60).add(p.z.mul(0.80)));
+    const b = field(pb, 1).mul(0.18).mul(float(1).sub(smoothstep(45, 160, distance)));
     const c = field(p, 2).mul(0.097).mul(float(1).sub(smoothstep(9, 42, distance)));
     return a.add(b).add(c).mul(float(1).sub(smoothstep(300, 1200, distance)));
   };
@@ -71,7 +74,11 @@ export function createOcean(air: AtmosphereNodes, strength: F, sea: number) {
   const bedDepth = attribute('waterDepth', 'float');
   const fixed = positionWorld.add(air.cameraPlanetPos);
   const axis = normalize(fixed.mul(vec3(1, air.axisScaleY.mul(air.axisScaleY), 1)));
-  const chop = slope(positionWorld, distance);
+  const camAltitude = length(air.cameraPlanetPos.mul(vec3(1, air.axisScaleY, 1))).sub(air.planetRadius);
+  const orbitWater = smoothstep(25000, 140000, camAltitude);
+  const sunHeightPre = dot(axis, sun);
+  const nightCalm = float(1).sub(smoothstep(-0.18, -0.02, sunHeightPre)).mul(float(1).sub(orbitWater));
+  const chop = slope(positionWorld, distance).mul(mix(float(1.0), float(0.06), nightCalm));
   const normal = normalize(axis.add(chop));
   water.normalNode = transformNormalToView(normal);
   const mu = clamp(dot(ray.negate(), normal), 0, 1);
@@ -79,8 +86,6 @@ export function createOcean(air: AtmosphereNodes, strength: F, sea: number) {
   const reflected = ray.add(normal.mul(mu.mul(2)));
   const sunHeight = dot(axis, sun);
   const illumination = smoothstep(-0.21, 0.32, sunHeight);
-  const camAltitude = length(air.cameraPlanetPos.mul(vec3(1, air.axisScaleY, 1))).sub(air.planetRadius);
-  const orbitWater = smoothstep(25000, 140000, camAltitude);
   const duskWater = smoothstep(-0.14, 0.04, sunHeight).mul(float(1).sub(smoothstep(0.06, 0.32, sunHeight)));
   // 行星近地动漫天空之镜：白天清澈晴空蔚蓝→深钴蓝天顶；黄昏琥珀粉橘→柔薰衣草紫
   const dayHorizon = mix(vec3(0.18, 0.52, 0.88), vec3(0.44, 0.68, 0.90), orbitWater);
@@ -131,8 +136,36 @@ export function createOcean(air: AtmosphereNodes, strength: F, sea: number) {
     .mul(float(1).sub(fresnel))
     .mul(mix(float(1), illumination.mul(0.84).add(0.16),
       smoothstep(30000, 190000, camAltitude).mul(strength)));
-  const night = vec3(0.0012, 0.0038, 0.008).mul(float(1).sub(illumination))
-    .mul(fresnel.add(0.12).add(foam.mul(1.2)));
+  const nightWater = float(1).sub(smoothstep(-0.18, -0.02, sunHeight)).mul(float(1).sub(orbitWater));
+  const reflElev = clamp(dot(reflected, axis), 0, 1);
+  const nightHorizonRefl = vec3(...NIGHT_PALETTE.horizon);
+  const nightZenithRefl = vec3(...NIGHT_PALETTE.zenith).mul(1.3);
+  const nightSkyRefl = mix(nightHorizonRefl, nightZenithRefl, smoothstep(0, 0.68, reflElev))
+    .mul(float(0.65).add(air.clouds.moonIntensity.mul(0.35)));
+
+  const moonCosW = clamp(dot(reflected, air.clouds.moonDir), 0, 1);
+  const mw2 = moonCosW.mul(moonCosW);
+  const mw4 = mw2.mul(mw2);
+  const mw8 = mw4.mul(mw4);
+  const mw14 = mw8.mul(mw4).mul(mw2);
+  const mw30 = mw14.mul(mw14).mul(mw2);
+  const mw240 = exp(moonCosW.sub(1).mul(240.0));
+  const moonHaloRefl = vec3(...NIGHT_PALETTE.moonHaloFar)
+    .mul(mw14)
+    .mul(air.clouds.moonIntensity)
+    .mul(0.65);
+  // Keep moonlight path peak strictly below the moon disc luminance so the moon remains the sole brightest element.
+  const moonPillar = vec3(0.42, 0.86, 1.06)
+    .mul(mw240.mul(0.48).add(mw30.mul(0.11)))
+    .mul(air.clouds.moonIntensity)
+    .mul(float(1).sub(distant));
+
+  const nightShore = vec3(0.06, 0.18, 0.34).mul(foam).mul(0.42);
+  const nightBase = vec3(0.003, 0.013, 0.032).mul(float(1).sub(illumination)).mul(fresnel.add(0.32));
+  const nightMirror = nightSkyRefl.add(moonHaloRefl).mul(fresnel)
+    .add(moonPillar.mul(fresnel.mul(0.72).add(0.28)))
+    .add(nightShore);
+  const night = nightBase.add(nightMirror.mul(nightWater));
   water.emissiveNode = reflection.mul(fresnel).add(vec3(0.12, 0.40, 0.42).mul(shallowCaustic).mul(0.09)).add(night);
   applyViewPath(water, airPath.transmission, airPath.radiance);
   const obscured = float(1).sub(airPath.transmission.g);
@@ -144,7 +177,8 @@ export function createOcean(air: AtmosphereNodes, strength: F, sea: number) {
   const cover = smoothstep(0, bedDepth.fwidth().max(0.07), bedDepth);
   const path = bedDepth.max(0).div(max(0.18, mu));
   const opacity = float(1).sub(exp(path.mul(-0.22)).mul(0.80).mul(float(1).sub(fresnel)));
-  water.opacityNode = cover.mul(max(foam, opacity));
+  const finalOpacity = mix(opacity, max(opacity, float(0.88)), nightWater);
+  water.opacityNode = cover.mul(max(foam, finalOpacity));
 
   // Underwater the local tangent plane is accurate across the visible path.
   // Trace the exit analytically, including at the camera near plane where the
